@@ -1,0 +1,65 @@
+# Contributing to dlm
+
+Developer-facing guide: toolchain, test gates and repository
+conventions. For the user-facing description and installation see
+README.md.
+
+## Toolchain
+
+The module requires Tarantool 3.3.1 or newer (CE or EE) and `tt`.
+All commands run from the repository root.
+
+## Test gates
+
+```sh
+make deps             # tt rocks make + pinned luatest 1.4.5, luacheck 0.26.0
+make lint             # luacheck over the whole tree
+make test             # luatest over test/unit
+make test-integration # luatest over test/integration
+```
+
+Every PR must pass all four. While there is no CI, these commands are
+the gate: the reviewer re-runs them on a real Tarantool 3.3.1
+environment and records the output in the review.
+
+## Tests
+
+- luatest discovers `*_test.lua`; file names mirror the unit they
+  cover (`dlm_test.lua`, `roles_dlm_test.lua`, `role_boot_test.lua`)
+  and group names are unique per file.
+- Unit tests (`test/unit`) are pure Lua, without `box.cfg`, and
+  resolve `dlm` and `roles.dlm` from the source tree with the
+  repository root as the working directory.
+- Integration tests (`test/integration`) boot real Tarantool 3
+  instances with `luatest.cluster` and must exercise the installed
+  rock, not the source tree. Every new integration test keeps the
+  harness contract:
+  `cluster:new(config, {setsearchroot = false}, {dir = <absolute dir
+  under the repo root>})`. luatest injects `package.setsearchroot()`
+  with its own launch directory by default, so without the contract an
+  instance loads the modules from the source tree and the installed
+  copy is never tested.
+- `role_boot_test.lua` pins the source of the loaded role to
+  `.rocks/share/tarantool/`. Negative control: with the contract in
+  place, moving the installed `roles/dlm.lua` away must make the boot
+  fail.
+- A new file under `dlm/` or `roles/` requires a matching
+  `build.install.lua` entry in the rockspec in the same commit,
+  otherwise it is not installed.
+
+## Repository layout
+
+```text
+dlm-scm-1.rockspec    the dlm library and the roles.dlm role, one rock
+Makefile              the four test gates above
+.luacheckrc           std=tarantool, 120 columns
+dlm/                  library (dlm/init.lua, dlm/version.lua)
+roles/                application role (roles/dlm.lua)
+test/unit/            pure-Lua luatest, no box
+test/integration/     luatest.cluster boot tests against the installed rock
+README.md             user-facing documentation
+CONTRIBUTING.md       this file, developer-facing documentation
+```
+
+Public documentation is these two files only: user-facing changes go
+to README.md, developer-facing ones here.
