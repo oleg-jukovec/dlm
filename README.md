@@ -25,15 +25,149 @@ Enable the role in the Tarantool 3 instance config:
 roles: [roles.dlm]
 ```
 
+## Two ways to use it
+
+There is one lock state and two entry points to it. They serve the
+same locks: one taken through either of them is held, refreshed and
+released through the other.
+
+1. Over IPROTO, through the stored procedures the role registers. Any
+   IPROTO client uses DLM with no DLM code on its side.
+2. As a Lua module, from code running inside a Tarantool 3 instance:
+   `require('dlm')` returns the module, has no side effects and sets
+   no global.
+
+### Over IPROTO
+
+The role registers exactly two stored procedures:
+
+| Procedure     | Arguments                                              | Result               |
+| ------------- | ------------------------------------------------------ | -------------------- |
+| `dlm.acquire` | `name` string, `ttl` integer, `token` string or `NULL` | `{token = <string>}` |
+| `dlm.release` | `name` string, `token` string                          | `NULL`               |
+
+```lua
+local net_box = require('net.box')
+
+local conn = net_box.new('127.0.0.1:3301',
+                         {user = 'app_user', password = 'secret'})
+local taken = conn:call('dlm.acquire', {'report-builder', 60})
+conn:call('dlm.release', {'report-builder', taken.token})
+```
+
+A CALLer needs the `execute` privilege on the two procedures, granted
+by the cluster config (see Access below), and needs no privilege on
+the lock space itself.
+
+### As a Lua module
+
+| Function                          | Result                          |
+| --------------------------------- | ------------------------------- |
+| `dlm.acquire(name, ttl[, token])` | `{token = <string>}`            |
+| `dlm.release(name, token)`        | nothing                         |
+| `dlm.init()`                      | nothing                         |
+| `dlm.free()`                      | nothing                         |
+| `dlm._VERSION`                    | module version, a semver string |
+
+```lua
+local dlm = require('dlm')
+
+local token = dlm.acquire('report-builder', 60).token
+dlm.release('report-builder', token)
+```
+
+`dlm.acquire` and `dlm.release` are the same functions the two stored
+procedures run, so both entry points behave identically.
+
+`dlm.init()` and `dlm.free()` have no stored procedures behind them:
+they create and drop the lock space, and an application normally
+never calls them because the role does. `dlm.free()` leaves the two
+procedures registered and callable: they answer `NOT_INITIALIZED`
+until the next `dlm.init()`.
+
 ## API
 
-| API            | Description                       |
-| -------------- | --------------------------------- |
-| `dlm._VERSION` | Module version, a semver string.  |
+### Arguments
 
-This is the whole public Lua API of the current release. The role
-module loads, logs its lifecycle and does nothing else; lock
-operations are not available yet.
+| Argument | Type                      | Constraint                                                   |
+| -------- | ------------------------- | ------------------------------------------------------------ |
+| `name`   | string                    | 1..255 bytes                                                 |
+| `ttl`    | integer, seconds          | at least 1, no upper bound, never a default                  |
+| `token`  | string, or `nil` / `NULL` | 1..255 bytes; `acquire` may omit it, `release` must pass one |
+
+Anything else, or a wrong argument count, is refused with
+`ILLEGAL_PARAMS` before a lock is read or written.
+
+`acquire` returns `{token = <string>}` for both entry points.
+`release` returns nothing over Lua and `NULL` over IPROTO; every
+other outcome is an error.
+
+### Lock semantics
+
+- A lock is held by an exact token string: pass your own token or let
+  DLM mint a UUID, and the effective token is always returned.
+- Only the current token changes a lock: releasing with any other
+  token — `NULL` included — reports `STALE_TOKEN`.
+- Acquiring a lock with the token that already holds it extends the
+  lease and returns the same token. That is how a lease is refreshed,
+  and it makes a re-sent request with your own token idempotent. A
+  generated token whose reply was lost cannot be retried: the lock
+  stays `IN_USE` for its holder until its lease expires.
+- A lock somebody else holds answers at once with `IN_USE`: there are
+  no queues and no waits.
+- An expired lock is free to take; its row may linger until the next
+  acquire replaces it.
+- Lock state is written synchronously (`is_sync`), so it survives an
+  RW failover. The service therefore needs a real replicaset: on a
+  lone instance the core refuses every lock write.
+- Calls run where they arrive. A write on a follower fails with a core
+  error; DLM neither redirects nor retries.
+
+### Access
+
+The role owns the DLM schema: it creates the lock space and registers
+the two stored procedures on the read-write instance. They replicate,
+and the role's `box.status` watcher registers them on an instance that
+becomes read-write without them. DLM never creates users, roles or
+grants: access is declared in the cluster config, where `execute` on
+the two procedures is enough.
+
+```yaml
+groups:
+  dlm_group:
+    credentials:
+      users:
+        app_user:
+          password: secret
+          privileges:
+            - permissions: [execute]
+              functions: [dlm.acquire, dlm.release]
+```
+
+The stored procedures are `setuid`, so a granted CALLer changes lock
+state without any grant on the lock space.
+
+### Module errors
+
+Every error DLM raises carries a `type` and a `code`, and both survive
+IPROTO. Classify by `type`. The codes are DLM's own tags rather than
+core error numbers; `ILLEGAL_PARAMS` is the one number taken from the
+core namespace under that name.
+
+| `type`            | `code` | Raised when                                  |
+| ----------------- | ------ | -------------------------------------------- |
+| `ILLEGAL_PARAMS`  | 1      | an argument breaks the constraints above     |
+| `IN_USE`          | 2      | the lock is held by another token            |
+| `NOT_FOUND`       | 3      | release of an absent or already expired lock |
+| `STALE_TOKEN`     | 4      | the token is not the one that holds the lock |
+| `NOT_INITIALIZED` | 5      | the lock space is missing                    |
+| `READ_ONLY`       | 6      | `dlm.init()` or `dlm.free()` on a follower   |
+
+### Core errors
+
+Whatever the core itself decides - a missing grant, a write on a
+follower, a synchronous-transaction failure - reaches the caller as a
+core error, with the core's own `type` and `code`.
 
 ## Development
 

@@ -25,6 +25,8 @@ build = {
     install = {
         lua = {
             ['dlm.init'] = 'dlm/init.lua',
+            ['dlm.core'] = 'dlm/core.lua',
+            ['dlm.errors'] = 'dlm/errors.lua',
             ['dlm.version'] = 'dlm/version.lua',
             ['roles.dlm'] = 'roles/dlm.lua',
         },

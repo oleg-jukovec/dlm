@@ -43,6 +43,15 @@ environment and records the output in the review.
   `.rocks/share/tarantool/`. Negative control: with the contract in
   place, moving the installed `roles/dlm.lua` away must make the boot
   fail.
+- CALL access is part of what integration tests verify: the service
+  never creates users, roles or grants, so a test's CALLer account
+  gets its EXECUTE on the stored procedures from the cluster config
+  (`credentials.users.<name>.privileges`).
+- The role registers only on entering read-write (apply() defers on a
+  follower, the `box.status` watcher registers a promoted one). A
+  surface dropped while the instance stays read-write stays dropped:
+  a test that drops the space or the procedures must not see the role
+  rebuild it, and `roles_dlm_test.lua` pins that rule.
 - A new file under `dlm/` or `roles/` requires a matching
   `build.install.lua` entry in the rockspec in the same commit,
   otherwise it is not installed.
@@ -53,7 +62,7 @@ environment and records the output in the review.
 dlm-scm-1.rockspec    the dlm library and the roles.dlm role, one rock
 Makefile              the four test gates above
 .luacheckrc           std=tarantool, 120 columns
-dlm/                  library (dlm/init.lua, dlm/version.lua)
+dlm/                  library (init, core, errors, version)
 roles/                application role (roles/dlm.lua)
 test/unit/            pure-Lua luatest, no box
 test/integration/     luatest.cluster boot tests against the installed rock

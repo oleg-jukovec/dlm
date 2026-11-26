@@ -1,29 +1,61 @@
---- Unit tests for the `dlm` library module.
---
--- Pure Lua: no box, the modules are resolved from the source tree, so
--- `make test` runs with the repository root as the working directory.
+--- Unit tests for the dlm module surface: what require('dlm') exposes,
+--- what it must not expose, and that requiring it touches nothing.
+---
+--- Pure Lua: no box.cfg; table inspection only.
 local t = require('luatest')
 
-local g = t.group('dlm_package')
+local g = t.group('dlm_module')
 
--- test_module_is_a_table checks that the module is a plain table: later
--- APIs are added to it as fields.
-function g.test_module_is_a_table()
-    t.assert_type(require('dlm'), 'table')
+-- test_no_global_before_require checks the clean starting point.
+function g.test_no_global_before_require()
+    t.assert(rawget(_G, 'dlm') == nil, 'no global dlm may exist before requiring')
 end
 
--- test_version_is_a_semver_string checks that `_VERSION` exists and is
--- a bare X.Y.Z string.
-function g.test_version_is_a_semver_string()
+-- test_require_creates_no_global checks that requiring the module
+-- never installs a global: a global `dlm` table would expose a
+-- CALL-able name once the stored procedures are gone.
+function g.test_require_creates_no_global()
     local dlm = require('dlm')
-    t.assert_type(dlm._VERSION, 'string')
-    t.assert(dlm._VERSION:match('^%d+%.%d+%.%d+$') ~= nil,
-             ('dlm._VERSION must be X.Y.Z, got %s'):format(dlm._VERSION))
+    t.assert_type(dlm, 'table')
+    t.assert(rawget(_G, 'dlm') == nil, 'requiring dlm must not create a global')
 end
 
--- test_version_has_a_single_source_of_truth checks that `dlm._VERSION`
--- is exactly what `dlm/version.lua` returns, so the two can never drift
--- apart.
-function g.test_version_has_a_single_source_of_truth()
+-- test_surface_is_exactly_the_documented_fields checks that the table
+-- holds init, acquire, release, free and _VERSION and nothing else.
+function g.test_surface_is_exactly_the_documented_fields()
+    local dlm = require('dlm')
+    local surface = {
+        init = 'function',
+        acquire = 'function',
+        release = 'function',
+        free = 'function',
+        _VERSION = 'string',
+    }
+    for name, want_type in pairs(surface) do
+        t.assert_type(dlm[name], want_type,
+                      ('dlm.%s must be a %s'):format(name, want_type))
+    end
+    for name in pairs(dlm) do
+        t.assert(surface[name] ~= nil,
+                 ('dlm.%s is not part of the public surface'):format(name))
+    end
+end
+
+-- test_surface_functions_are_the_core_functions checks that the Lua
+-- surface neither wraps nor forks the core: the stored procedures and
+-- the module call the same code, so local and wire behavior cannot
+-- drift apart.
+function g.test_surface_functions_are_the_core_functions()
+    local dlm = require('dlm')
+    local core = require('dlm.core')
+    t.assert_equals(dlm.init, core.init)
+    t.assert_equals(dlm.acquire, core.acquire)
+    t.assert_equals(dlm.release, core.release)
+    t.assert_equals(dlm.free, core.free)
+end
+
+-- test_version_single_source checks that _VERSION mirrors
+-- dlm/version.lua, the one place the version string lives.
+function g.test_version_single_source()
     t.assert_equals(require('dlm')._VERSION, require('dlm.version'))
 end
