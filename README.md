@@ -41,10 +41,10 @@ released through the other.
 
 The role registers exactly two stored procedures:
 
-| Procedure     | Arguments                                              | Result               |
-| ------------- | ------------------------------------------------------ | -------------------- |
-| `dlm.acquire` | `name` string, `ttl` integer, `token` string or `NULL` | `{token = <string>}` |
-| `dlm.release` | `name` string, `token` string                          | `NULL`               |
+| Procedure     | Arguments                                                      | Result               |
+| ------------- | -------------------------------------------------------------- | -------------------- |
+| `dlm.acquire` | `name` string, `ttl` integer, `opts` map or none               | `{token = <string>}` |
+| `dlm.release` | `name` string, `token` string or `nil` / `NULL`                | `NULL`               |
 
 ```lua
 local net_box = require('net.box')
@@ -53,6 +53,11 @@ local conn = net_box.new('127.0.0.1:3301',
                          {user = 'app_user', password = 'secret'})
 local taken = conn:call('dlm.acquire', {'report-builder', 60})
 conn:call('dlm.release', {'report-builder', taken.token})
+
+-- Wait up to 10 seconds for a lock somebody else may hold.
+local held = conn:call('dlm.acquire',
+                       {'report-builder', 60,
+                        {token = 'me', timeout = 10}})
 ```
 
 A CALLer needs the `execute` privilege on the two procedures, granted
@@ -61,19 +66,23 @@ the lock space itself.
 
 ### As a Lua module
 
-| Function                          | Result                          |
-| --------------------------------- | ------------------------------- |
-| `dlm.acquire(name, ttl[, token])` | `{token = <string>}`            |
-| `dlm.release(name, token)`        | nothing                         |
-| `dlm.init()`                      | nothing                         |
-| `dlm.free()`                      | nothing                         |
-| `dlm._VERSION`                    | module version, a semver string |
+| Function                             | Result                          |
+| ------------------------------------ | ------------------------------- |
+| `dlm.acquire(name, ttl[, opts])`     | `{token = <string>}`            |
+| `dlm.release(name, token)`           | nothing                         |
+| `dlm.init()`                         | nothing                         |
+| `dlm.free()`                         | nothing                         |
+| `dlm._VERSION`                       | module version, a semver string |
 
 ```lua
 local dlm = require('dlm')
 
 local token = dlm.acquire('report-builder', 60).token
 dlm.release('report-builder', token)
+
+-- Wait up to 10 seconds, then give up: IN_USE.
+local held = dlm.acquire('report-builder', 60,
+                         {token = 'me', timeout = 10}).token
 ```
 
 `dlm.acquire` and `dlm.release` are the same functions the two stored
@@ -89,14 +98,22 @@ until the next `dlm.init()`.
 
 ### Arguments
 
-| Argument | Type                      | Constraint                                                   |
-| -------- | ------------------------- | ------------------------------------------------------------ |
-| `name`   | string                    | 1..255 bytes                                                 |
-| `ttl`    | integer, seconds          | at least 1, no upper bound, never a default                  |
-| `token`  | string, or `nil` / `NULL` | 1..255 bytes; `acquire` may omit it, `release` must pass one |
+| Argument  | Type                      | Constraint                                                           |
+| --------- | ------------------------- | -------------------------------------------------------------------- |
+| `name`    | string                    | 1..255 bytes                                                         |
+| `ttl`     | integer, seconds          | at least 1, no upper bound, never a default                          |
+| `opts`    | map, `acquire` only       | only the keys `token` and `timeout` below, no positional token       |
+| `token`   | string, or `nil` / `NULL` | 1..255 bytes; `acquire` takes it in `opts`, `release` may omit it    |
+| `timeout` | integer, seconds          | at least 0, no upper bound; how long a conflicting `acquire` waits   |
 
-Anything else, or a wrong argument count, is refused with
-`ILLEGAL_PARAMS` before a lock is read or written.
+Anything malformed — a wrong argument count, a wrong-typed `name`,
+`ttl`, `opts`, or `release` token — is refused with `ILLEGAL_PARAMS`
+before a lock is read or written. Over IPROTO a msgpack `NULL` is a
+value, not an absence: a `NULL` in an `acquire` options position, the
+options argument or any option value, is refused the same way, while
+a `NULL` `release` token is well formed input that can only end in
+`STALE_TOKEN` or `NOT_FOUND`. A `timeout` of `0` means one attempt,
+like no `timeout` at all.
 
 `acquire` returns `{token = <string>}` for both entry points.
 `release` returns nothing over Lua and `NULL` over IPROTO; every
@@ -113,15 +130,33 @@ other outcome is an error.
   and it makes a re-sent request with your own token idempotent. A
   generated token whose reply was lost cannot be retried: the lock
   stays `IN_USE` for its holder until its lease expires.
-- A lock somebody else holds answers at once with `IN_USE`: there are
-  no queues and no waits.
+- A lock somebody else holds answers `IN_USE` at once unless the
+  `acquire` carries `opts.timeout`: the server then repeats the
+  acquire decision in the request's own fiber, at most once every
+  0.1 s, until the holder lets go, the lease expires (the takeover
+  lands exactly at expiry), or the patience runs out. The wait is
+  patience, not a lease: the ttl still counts from the moment the
+  wait wins. A wait that runs out reports the same `IN_USE` as an
+  immediate conflict.
+- A wait queues nobody and promises no fairness: every attempt races
+  against everyone else, a caller that did not ask to wait can
+  snatch a just-freed lock from under waiters, and a holder that
+  keeps refreshing can starve them. The service keeps no wait state.
+- A refresh never waits: a caller whose token already holds the lock
+  is answered at once, however large its `timeout`.
+- A client disconnect does not cancel the request: an abandoned
+  waiter keeps trying and can still take the lock when it frees. If
+  a waiting `acquire` may be retried, pass your own token: re-sending
+  the same call converges on the refresh path.
 - An expired lock is free to take; its row may linger until the next
   acquire replaces it.
 - Lock state is written synchronously (`is_sync`), so it survives an
   RW failover. The service therefore needs a real replicaset: on a
   lone instance the core refuses every lock write.
 - Calls run where they arrive. A write on a follower fails with a core
-  error; DLM neither redirects nor retries.
+  error; DLM neither redirects nor retries. A waiting `acquire` on a
+  follower polls the replica it can read and reports `IN_USE` at its
+  deadline; nothing about a wait is routed or kept by the service.
 
 ### Access
 
@@ -154,14 +189,14 @@ IPROTO. Classify by `type`. The codes are DLM's own tags rather than
 core error numbers; `ILLEGAL_PARAMS` is the one number taken from the
 core namespace under that name.
 
-| `type`            | `code` | Raised when                                  |
-| ----------------- | ------ | -------------------------------------------- |
-| `ILLEGAL_PARAMS`  | 1      | an argument breaks the constraints above     |
-| `IN_USE`          | 2      | the lock is held by another token            |
-| `NOT_FOUND`       | 3      | release of an absent or already expired lock |
-| `STALE_TOKEN`     | 4      | the token is not the one that holds the lock |
-| `NOT_INITIALIZED` | 5      | the lock space is missing                    |
-| `READ_ONLY`       | 6      | `dlm.init()` or `dlm.free()` on a follower   |
+| `type`            | `code` | Raised when                                                |
+| ----------------- | ------ | ---------------------------------------------------------- |
+| `ILLEGAL_PARAMS`  | 1      | an argument breaks the constraints above                   |
+| `IN_USE`          | 2      | the lock is held by another token, at once or after a wait |
+| `NOT_FOUND`       | 3      | release of an absent or already expired lock               |
+| `STALE_TOKEN`     | 4      | the token is not the one that holds the lock               |
+| `NOT_INITIALIZED` | 5      | the lock space is missing                                  |
+| `READ_ONLY`       | 6      | `dlm.init()` or `dlm.free()` on a follower                 |
 
 ### Core errors
 

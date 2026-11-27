@@ -1,8 +1,10 @@
 --- Unit tests for the pure-Lua parts of dlm/core.lua: the argument
---- validators, token generation, and the caller-token contract. The
---- validators raise before touching storage, so these run without any
---- box; the transaction bodies are covered by the integration suite.
+--- validators, the wake-up decision of a waiting acquire, token
+--- generation, and the caller-token contract. The validators raise
+--- before touching storage, so these run without any box; the
+--- transaction bodies are covered by the integration suite.
 local t = require('luatest')
+local msgpack = require('msgpack')
 
 local core = require('dlm.core')
 local errors = require('dlm.errors')
@@ -53,16 +55,110 @@ function g.test_acquire_ttl_validation()
     core.validate_acquire('k', 2 ^ 40)                        -- Large ttls are accepted, never clamped.
 end
 
--- test_acquire_token_and_arity_validation checks the optional token
--- bound and that three arguments are the ceiling.
-function g.test_acquire_token_and_arity_validation()
-    assert_illegal(core.validate_acquire, 'k', 30, 7)             -- A number instead of a token.
-    assert_illegal(core.validate_acquire, 'k', 30, '')            -- Empty token.
-    assert_illegal(core.validate_acquire, 'k', 30, string.rep('t', 256))
-    assert_illegal(core.validate_acquire, 'k', 30, 'T', 'extra')  -- Arity above three.
+-- test_acquire_accepts_the_options_forms checks that every documented
+-- options shape validates and the absent forms normalize to an empty map.
+function g.test_acquire_accepts_the_options_forms()
+    local omitted = select(3, core.validate_acquire('k', 30))
+    local explicit_nil = select(3, core.validate_acquire('k', 30, nil))
 
-    core.validate_acquire('k', 30, nil)                           -- Three args, accepted.
-    core.validate_acquire('k', 30, string.rep('t', 255))          -- Boundary, accepted.
+    for _, opts in ipairs({{}, {token = 'T1'}, {timeout = 0}, {timeout = 30},
+                           {token = 'T1', timeout = 30},
+                           {token = string.rep('t', 255)}, -- Length boundary.
+                           {timeout = 2 ^ 40}}) do          -- No upper bound, no clamp.
+        local name, ttl, options = core.validate_acquire('k', 30, opts)
+        t.assert_equals(name, 'k')
+        t.assert_equals(ttl, 30)
+        t.assert_type(options, 'table')
+    end
+
+    for _, opts in ipairs({omitted, explicit_nil}) do
+        t.assert_type(opts, 'table')
+        t.assert_equals(next(opts), nil, 'the absent forms normalize to an empty map')
+    end
+end
+
+-- test_acquire_rejects_options_that_are_not_a_table checks that a third
+-- argument which is not a table is refused, the old positional token and
+-- a wire NULL included.
+function g.test_acquire_rejects_options_that_are_not_a_table()
+    assert_illegal(core.validate_acquire, 'k', 30, 'T1')               -- The old positional token.
+    assert_illegal(core.validate_acquire, 'k', 30, string.rep('t', 256))
+    assert_illegal(core.validate_acquire, 'k', 30, '')
+    assert_illegal(core.validate_acquire, 'k', 30, 7)
+    assert_illegal(core.validate_acquire, 'k', 30, true)
+    assert_illegal(core.validate_acquire, 'k', 30, print)              -- A function is not a map.
+    assert_illegal(core.validate_acquire, 'k', 30, msgpack.NULL)       -- A NULL is not absence.
+end
+
+-- test_acquire_rejects_keys_that_are_not_token_or_timeout checks that an
+-- unknown option key is refused, so a typo cannot mean "no waiting".
+function g.test_acquire_rejects_keys_that_are_not_token_or_timeout()
+    assert_illegal(core.validate_acquire, 'k', 30, {tiemout = 5})      -- The typo case.
+    assert_illegal(core.validate_acquire, 'k', 30, {foo = 1})
+    assert_illegal(core.validate_acquire, 'k', 30, {Token = 'T1'})     -- Case matters.
+    assert_illegal(core.validate_acquire, 'k', 30, {'token'})          -- Array part.
+    assert_illegal(core.validate_acquire, 'k', 30, {[2] = 5})          -- Numeric key.
+    assert_illegal(core.validate_acquire, 'k', 30, {[true] = 5})       -- Any non-string key.
+end
+
+-- test_acquire_rejects_option_values_that_are_out_of_contract checks the
+-- token bound and that a timeout is a whole number of non-negative seconds.
+function g.test_acquire_rejects_option_values_that_are_out_of_contract()
+    assert_illegal(core.validate_acquire, 'k', 30, {token = 5})
+    assert_illegal(core.validate_acquire, 'k', 30, {token = ''})
+    assert_illegal(core.validate_acquire, 'k', 30, {token = string.rep('t', 256)})
+    assert_illegal(core.validate_acquire, 'k', 30, {token = true})
+    assert_illegal(core.validate_acquire, 'k', 30, {token = {}})
+    assert_illegal(core.validate_acquire, 'k', 30, {timeout = -1})
+    assert_illegal(core.validate_acquire, 'k', 30, {timeout = 0.5})
+    assert_illegal(core.validate_acquire, 'k', 30, {timeout = '30'})
+    assert_illegal(core.validate_acquire, 'k', 30, {timeout = true})
+    assert_illegal(core.validate_acquire, 'k', 30, {timeout = 0 / 0})
+    assert_illegal(core.validate_acquire, 'k', 30, {timeout = 1 / 0})
+    assert_illegal(core.validate_acquire, 'k', 30, {timeout = -1 / 0})
+end
+
+-- test_acquire_rejects_a_null_option_value covers the one value that
+-- cannot be caught by comparing with nil: a decoded msgpack NULL keeps
+-- its key and compares equal to nil, so option values are read by type.
+function g.test_acquire_rejects_a_null_option_value()
+    local decoded = msgpack.decode(msgpack.encode({token = msgpack.NULL}))
+    t.assert_equals(type(decoded.token), 'cdata')
+    t.assert(decoded.token == nil, 'a decoded NULL compares equal to nil')
+    assert_illegal(core.validate_acquire, 'k', 30, decoded)
+
+    local opts = {timeout = msgpack.NULL}
+    t.assert(opts.timeout == nil, 'a NULL keeps its key but compares equal to nil')
+    t.assert_equals(type(next(opts)), 'string', 'the key is really there')
+    assert_illegal(core.validate_acquire, 'k', 30, opts)
+end
+
+-- test_acquire_arity_validation checks that a fourth argument is refused
+-- even behind a legal options map.
+function g.test_acquire_arity_validation()
+    assert_illegal(core.validate_acquire)
+    assert_illegal(core.validate_acquire, 'k')
+    assert_illegal(core.validate_acquire, 'k', 30, {token = 'T1'}, 'extra')
+
+    core.validate_acquire('k', 30, {token = 'T1'})
+end
+
+-- test_wake_at_picks_the_earliest_event checks that a waiting acquire
+-- wakes at the earliest of the poll tick, its own deadline and the expiry
+-- of the row it lost to.
+function g.test_wake_at_picks_the_earliest_event()
+    t.assert_equals(core.wake_at(10, 20, 19.5), 10.1)    -- The poll tick comes first.
+    t.assert_equals(core.wake_at(10, 20, 10.04), 10.04)  -- The lease dies first.
+    t.assert_equals(core.wake_at(10, 20, 10.1), 10.1)    -- Tick and expiry agree.
+    t.assert_equals(core.wake_at(10, 10.05, 19), 10.05)  -- The patience ends first.
+    t.assert_equals(core.wake_at(10, 20, 9.5), 9.5)      -- Nothing to wait for.
+
+    for _, expires_at in ipairs({5, 10.04, 10.1, 19.5, 2 ^ 40}) do
+        local wake_at = core.wake_at(10, 10.05, expires_at)
+        t.assert_type(wake_at, 'number')
+        t.assert(wake_at <= 10.05,
+                 ('the deadline bounds the wake-up, got %s'):format(wake_at))
+    end
 end
 
 -- test_release_validation checks the exact two-argument arity and the

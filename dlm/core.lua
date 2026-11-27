@@ -1,10 +1,9 @@
 --- The dlm service logic: schema management, acquire and release.
 --
 -- Every mutation runs in one transaction with read-confirmed isolation
--- and the sync flag, so lock state survives an RW failover. There are
--- no background fibers and no wait queues: a single RW instance of the
--- storage group serializes writes per lock name, and token fencing is
--- an exact-string comparison against the row.
+-- and the sync flag, so lock state survives an RW failover. A single RW
+-- instance of the storage group serializes writes per lock name, and
+-- token fencing is an exact-string comparison against the row.
 
 local fiber = require('fiber')
 local uuid = require('uuid')
@@ -25,6 +24,8 @@ local ACQUIRED_AT = 4
 local MAX_NAME_LEN = 255  -- Bytes.
 local MAX_TOKEN_LEN = 255 -- Bytes.
 local MIN_TTL = 1         -- Seconds, the lower bound of the ttl.
+local MIN_TIMEOUT = 0     -- Seconds, the lower bound of the timeout; 0 is one attempt.
+local POLL_INTERVAL = 0.1 -- Seconds, the longest a waiting caller sleeps between attempts.
 
 local TUPLE_FORMAT = {
     {name = 'name', type = 'string'},
@@ -46,11 +47,41 @@ local function is_string(value, max_len)
     return type(value) == 'string' and #value >= 1 and #value <= max_len
 end
 
+-- A wire NULL arrives as box.NULL: a cdata that keeps its key yet
+-- compares equal to nil, so the options argument and every option value
+-- is tested by type() -- `~= nil` would pass a wire NULL for absence.
+local function validate_opts(opts)
+    if type(opts) ~= 'table' then
+        errors.new(errors.ILLEGAL_PARAMS,
+                   'dlm.acquire options must be a table of token and timeout')
+    end
+    for key, value in pairs(opts) do
+        if key == 'token' then
+            if not is_string(value, MAX_TOKEN_LEN) then
+                errors.new(errors.ILLEGAL_PARAMS,
+                           ('options key token must be a string of ' ..
+                            '1..%d bytes'):format(MAX_TOKEN_LEN))
+            end
+        elseif key == 'timeout' then
+            if not is_integer(value) or value < MIN_TIMEOUT then
+                errors.new(errors.ILLEGAL_PARAMS,
+                           ('options key timeout must be an integer of at ' ..
+                            'least %d seconds'):format(MIN_TIMEOUT))
+            end
+        else
+            errors.new(errors.ILLEGAL_PARAMS,
+                       ('dlm.acquire options accept token and timeout, got %s')
+                       :format(tostring(key)))
+        end
+    end
+end
+
 -- validate_acquire checks one CALL's arguments before any storage
 -- access: name is a string of 1..MAX_NAME_LEN bytes, ttl is an integer
--- of at least MIN_TTL seconds with no upper bound, token is nil or a
--- string of 1..MAX_TOKEN_LEN bytes, and there are exactly 2 or 3
--- arguments.
+-- of at least MIN_TTL seconds with no upper bound, and the optional
+-- third argument is an options map validate_opts accepts. There are
+-- exactly 2 or 3 arguments; an omitted options argument and an explicit
+-- Lua nil both become the empty map.
 --
 -- The wire CALL hands the argument array to the `function(...)` body,
 -- so the argument count survives to here: nils inside the array are
@@ -60,9 +91,9 @@ function core.validate_acquire(...)
     local argc = select('#', ...)
     if argc < 2 or argc > 3 then
         errors.new(errors.ILLEGAL_PARAMS,
-                   'dlm.acquire takes 2 or 3 arguments: name, ttl[, token]')
+                   'dlm.acquire takes 2 or 3 arguments: name, ttl, opts')
     end
-    local name, ttl, token = ...
+    local name, ttl, opts = ...
     if not is_string(name, MAX_NAME_LEN) then
         errors.new(errors.ILLEGAL_PARAMS,
                    ('name must be a string of 1..%d bytes'):format(MAX_NAME_LEN))
@@ -72,11 +103,12 @@ function core.validate_acquire(...)
                    ('ttl must be an integer of at least %d seconds')
                    :format(MIN_TTL))
     end
-    if token ~= nil and not is_string(token, MAX_TOKEN_LEN) then
-        errors.new(errors.ILLEGAL_PARAMS,
-                   ('token must be nil or a string of 1..%d bytes')
-                   :format(MAX_TOKEN_LEN))
+    if type(opts) == 'nil' then
+        opts = {}
+    else
+        validate_opts(opts)
     end
+    return name, ttl, opts
 end
 
 -- validate_release is the same discipline: exactly 2 arguments, a
@@ -196,16 +228,27 @@ function core.free()
     end
 end
 
--- acquire takes the lock or reports why not. It returns
--- {token = <effective token>}.
---
--- Re-sending (name, ttl, token) with the row's current token refreshes
--- the lease in place: it never mints a second token and never fails as
--- a conflict.
-function core.acquire(...)
-    core.validate_acquire(...)
-    local name, ttl, token = ...
-    local space = space_or_raise()
+-- wake_at is the instant the next acquire attempt should run: the
+-- earliest of the next poll tick, the caller's own deadline and the
+-- expiry of the row the previous attempt lost to.
+function core.wake_at(now, deadline, expires_at)
+    return math.min(now + POLL_INTERVAL, deadline, expires_at)
+end
+
+-- in_use reports that a foreign party holds the lock; a caller that
+-- asked to wait gets the patience that ran out in the message.
+local function in_use(name, waited)
+    if waited == 0 then
+        errors.new(errors.IN_USE, ('lock %q is held'):format(name))
+    end
+    errors.new(errors.IN_USE,
+               ('lock %q is held, %s s of waiting did not free it')
+               :format(name, waited))
+end
+
+-- attempt runs the grant/refresh/conflict decision in one transaction;
+-- an attempt that loses hands back the expiry of the row it lost to.
+local function attempt(space, name, ttl, token)
     return transact(function()
         local row = space:get({name})
         local now = fiber.clock()
@@ -223,12 +266,41 @@ function core.acquire(...)
             space:put({name, row[TOKEN], now + ttl, row[ACQUIRED_AT]})
             return {token = row[TOKEN]}
         end
-        -- Held under some other token, nil included: the conflict is
-        -- reported at once, nobody waits.
-        return errors.new(errors.IN_USE,
-                          ('lock %q is held (ttl covers it until expiry)')
-                          :format(name))
+        -- A presented nil never matches the stored token, so it
+        -- conflicts like any foreign token.
+        return {held_until = row[EXPIRES_AT]}
     end)
+end
+
+-- acquire takes the lock or reports why not. It returns
+-- {token = <effective token>}.
+--
+-- Re-sending (name, ttl, {token = <current token>}) refreshes the lease
+-- in place: it never mints a second token and never fails as a
+-- conflict. `opts.timeout` bounds how long a conflicting call repeats
+-- its decision in its own CALL fiber, one request in flight and the
+-- service keeping no waiter state, before it reports IN_USE; an absent
+-- timeout and 0 make exactly one attempt.
+function core.acquire(...)
+    local name, ttl, opts = core.validate_acquire(...)
+    local space = space_or_raise()
+    local token = opts.token
+    local timeout = opts.timeout or 0
+    local deadline = fiber.clock() + timeout
+    while true do
+        local outcome = attempt(space, name, ttl, token)
+        if outcome.held_until == nil then
+            return outcome
+        end
+        local now = fiber.clock()
+        if now >= deadline then
+            in_use(name, timeout)
+        end
+        local wake_at = core.wake_at(now, deadline, outcome.held_until)
+        if wake_at > now then
+            fiber.sleep(wake_at - now)
+        end
+    end
 end
 
 -- release deletes the row on an exact token match and returns nil;

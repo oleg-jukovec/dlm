@@ -168,6 +168,59 @@ local function call_error(cn, name, args, kind_type, kind_code)
     return err
 end
 
+-- ANSWERED_AT_ONCE bounds a no-wait answer to one round trip; WAKE_SLACK
+-- gives a waiter five poll ticks of slack against a loaded runner.
+local ANSWERED_AT_ONCE = 0.5
+local WAKE_SLACK = 0.5
+
+local function timed_call(cn, name, args)
+    local started = fiber.time()
+    local ok, res = pcall(cn.call, cn, name, args)
+    local finished = fiber.time()
+    return {ok = ok, res = res, elapsed = finished - started, finished = finished}
+end
+
+local function timed_ok(cn, name, args)
+    local out = timed_call(cn, name, args)
+    t.assert(out.ok, ('CALL %s must succeed, got: %s'):format(name, tostring(out.res)))
+    return out.res, out.elapsed
+end
+
+local function timed_error(cn, name, args, kind_type, kind_code)
+    local out = timed_call(cn, name, args)
+    t.assert(not out.ok, ('CALL %s must fail'):format(name))
+    assert_wire_error(out.res, kind_type, kind_code)
+    return out.res, out.elapsed, out.finished
+end
+
+local function assert_at_once(elapsed, what)
+    t.assert(elapsed < ANSWERED_AT_ONCE,
+             ('%s must answer at once, took %.3f s'):format(what, elapsed))
+end
+
+local function assert_deadline_kept(elapsed, waited, max_oversleep, what)
+    t.assert(elapsed >= waited and elapsed <= waited + max_oversleep,
+             ('%s must hold the caller near its deadline, waited %.3f s')
+             :format(what, elapsed))
+end
+
+-- waiter parks the CALL in its own fiber on its own connection: a
+-- waiting CALL blocks, and the test's fiber must stay free to release.
+local function waiter(args)
+    local cn = connect(g.rw, CALLER, CALLER_PASSWORD)
+    local f = fiber.new(function()
+        return timed_call(cn, ACQUIRE, args)
+    end)
+    f:set_joinable(true)
+    return {
+        cn = cn,
+        join = function()
+            local _, out = f:join()
+            return out
+        end,
+    }
+end
+
 -- The admin console is the only reader of lock state: a granted CALL
 -- user deliberately cannot read the space itself.
 local function row_of(srv, name)
@@ -296,8 +349,9 @@ function g.test_a_second_registration_pass_leaves_the_rows_and_grants_alone()
                     'a second pass must leave the function rows and their grants alone')
     -- The grants being intact is what the CALLer feels: it is served
     -- right away, with no config pass in between.
-    t.assert_equals(g.caller:call(ACQUIRE, {'second-pass', TTL, 'T1'}).token,
-                    'T1', 'the CALLer keeps its grants across a second pass')
+    local granted = g.caller:call(ACQUIRE, {'second-pass', TTL, {token = 'T1'}})
+    t.assert_equals(granted.token, 'T1',
+                    'the CALLer keeps its grants across a second pass')
     g.caller:call(RELEASE, {'second-pass', 'T1'})
 end
 
@@ -309,8 +363,9 @@ end
 function g.test_the_in_process_surface_serves_the_same_lock_as_the_wire()
     local minted = g.rw:eval([[
         local dlm = require('dlm')
-        local res = dlm.acquire('in-process', 30, nil)
-        local ok, err = pcall(dlm.acquire, 'in-process', 30, 'intruder')
+        local res = dlm.acquire('in-process', 30)
+        local ok, err = pcall(dlm.acquire, 'in-process', 30,
+                              {token = 'intruder'})
         return {token = res.token,
                 conflict = ok and 'acquire succeeded' or err.type,
                 code = ok and 0 or err.code}
@@ -319,16 +374,18 @@ function g.test_the_in_process_surface_serves_the_same_lock_as_the_wire()
                     'the in-process path mints a token of the same shape')
     t.assert_equals(minted.conflict, 'IN_USE')
     t.assert_equals(minted.code, 2)
-    call_error(g.caller, ACQUIRE, {'in-process', TTL, 'wire-token'}, 'IN_USE', 2)
+    call_error(g.caller, ACQUIRE,
+               {'in-process', TTL, {token = 'wire-token'}}, 'IN_USE', 2)
     t.assert_equals(row_of(g.rw, 'in-process').token, minted.token,
                     'the wire reads the row the module wrote')
     t.assert(g.caller:call(RELEASE, {'in-process', minted.token}) == nil,
              'the wire releases a token minted in process')
 
-    g.caller:call(ACQUIRE, {'wire-first', TTL, 'wire-token'})
+    g.caller:call(ACQUIRE, {'wire-first', TTL, {token = 'wire-token'}})
     local released = g.rw:eval([[
         local dlm = require('dlm')
-        local ok, err = pcall(dlm.acquire, 'wire-first', 30, 'other')
+        local ok, err = pcall(dlm.acquire, 'wire-first', 30,
+                              {token = 'other'})
         local done = {pcall(dlm.release, 'wire-first', 'wire-token')}
         return {conflict = ok and 'acquire succeeded' or err.type,
                 release_ok = done[1], result = done[2]}
@@ -355,7 +412,7 @@ end
 -- test_acquire_mints_a_uuid_token checks the generated-token path: a
 -- 36-byte uuid string is stored as given.
 function g.test_acquire_mints_a_uuid_token()
-    local res = g.caller:call(ACQUIRE, {'minty', TTL, box.NULL})
+    local res = g.caller:call(ACQUIRE, {'minty', TTL})
     t.assert_type(res, 'table', 'a successful acquire returns a map')
     t.assert_equals(res.token:match('^[%x]+-[%x]+-[%x]+-[%x]+-[%x]+$') ~= nil,
                     true, 'the token must be a uuid string')
@@ -369,7 +426,7 @@ end
 -- test_acquire_adopts_the_supplied_token checks the verbatim
 -- caller-token path.
 function g.test_acquire_adopts_the_supplied_token()
-    local res = g.caller:call(ACQUIRE, {'adopt', TTL, 'MY-OWN-TOKEN'})
+    local res = g.caller:call(ACQUIRE, {'adopt', TTL, {token = 'MY-OWN-TOKEN'}})
     t.assert_equals(res.token, 'MY-OWN-TOKEN')
     t.assert_equals(row_of(g.rw, 'adopt').token, 'MY-OWN-TOKEN')
     g.caller:call(RELEASE, {'adopt', 'MY-OWN-TOKEN'})
@@ -378,19 +435,23 @@ end
 -- test_acquire_foreign_token_reports_in_use checks the conflict: the
 -- second holder is refused at once and the row is left alone.
 function g.test_acquire_foreign_token_reports_in_use()
-    t.assert_equals(g.caller:call(ACQUIRE, {'held', TTL, 'T1'}).token, 'T1')
-    local err = call_error(g.caller, ACQUIRE, {'held', TTL, 'T2'}, 'IN_USE', 2)
+    local holder = g.caller:call(ACQUIRE, {'held', TTL, {token = 'T1'}})
+    t.assert_equals(holder.token, 'T1')
+    local err = call_error(g.caller, ACQUIRE,
+                           {'held', TTL, {token = 'T2'}}, 'IN_USE', 2)
     t.assert(err.message:find('held') ~= nil,
              ('the message names the lock: %s'):format(err.message))
     t.assert_equals(row_of(g.rw, 'held').token, 'T1', 'the holder keeps the row')
     g.caller:call(RELEASE, {'held', 'T1'})
 end
 
--- test_acquire_nil_token_on_held_lock_reports_in_use checks that a
--- nil token never matches: it conflicts like any foreign token.
-function g.test_acquire_nil_token_on_held_lock_reports_in_use()
-    t.assert_equals(g.caller:call(ACQUIRE, {'nilheld', TTL, 'T1'}).token, 'T1')
-    call_error(g.caller, ACQUIRE, {'nilheld', TTL, box.NULL}, 'IN_USE', 2)
+-- test_acquire_without_a_token_on_held_lock_reports_in_use checks that
+-- an absent token never matches: a call that presents no token
+-- conflicts like any foreign one.
+function g.test_acquire_without_a_token_on_held_lock_reports_in_use()
+    local held = g.caller:call(ACQUIRE, {'nilheld', TTL, {token = 'T1'}})
+    t.assert_equals(held.token, 'T1')
+    call_error(g.caller, ACQUIRE, {'nilheld', TTL}, 'IN_USE', 2)
     t.assert_equals(row_of(g.rw, 'nilheld').token, 'T1')
     g.caller:call(RELEASE, {'nilheld', 'T1'})
 end
@@ -399,8 +460,9 @@ end
 -- same token re-acquiring its own lock never conflicts and never
 -- mints a second token.
 function g.test_acquire_refresh_converges_on_the_same_token()
-    t.assert_equals(g.caller:call(ACQUIRE, {'refresh', TTL, 'T1'}).token, 'T1')
-    local again = g.caller:call(ACQUIRE, {'refresh', TTL, 'T1'})
+    local taken = g.caller:call(ACQUIRE, {'refresh', TTL, {token = 'T1'}})
+    t.assert_equals(taken.token, 'T1')
+    local again = g.caller:call(ACQUIRE, {'refresh', TTL, {token = 'T1'}})
     t.assert_equals(again.token, 'T1')
     local rows = g.rw:eval([[
         return #box.space.dlm_locks:select('refresh')
@@ -413,10 +475,10 @@ end
 -- arithmetic of a refresh: expires_at extends, acquired_at and the
 -- token stay.
 function g.test_acquire_refresh_moves_expiry_keeps_history()
-    g.caller:call(ACQUIRE, {'lease', TTL, 'T1'})
+    g.caller:call(ACQUIRE, {'lease', TTL, {token = 'T1'}})
     local before = row_of(g.rw, 'lease')
     fiber.sleep(0.5)
-    g.caller:call(ACQUIRE, {'lease', TTL, 'T1'})
+    g.caller:call(ACQUIRE, {'lease', TTL, {token = 'T1'}})
     local after = row_of(g.rw, 'lease')
     t.assert(after.expires_at > before.expires_at,
              ('expires_at must move: %s -> %s')
@@ -431,7 +493,7 @@ end
 -- net.box decodes a nil procedure result into box.NULL, a cdata that
 -- compares equal to nil and carries nothing.
 function g.test_release_returns_nothing()
-    g.caller:call(ACQUIRE, {'gone', TTL, 'T1'})
+    g.caller:call(ACQUIRE, {'gone', TTL, {token = 'T1'}})
     local res = g.caller:call(RELEASE, {'gone', 'T1'})
     t.assert(res == nil, 'a released lock must return nothing')
     t.assert_equals(row_of(g.rw, 'gone'), nil, 'the row is deleted')
@@ -450,7 +512,7 @@ end
 -- expiry path: a dead lock answers NOT_FOUND to its own former
 -- holder, and the stale row stays for whoever re-acquires it.
 function g.test_release_expired_lock_reports_not_found()
-    local res = g.caller:call(ACQUIRE, {'shortlived', 2, 'T1'})
+    local res = g.caller:call(ACQUIRE, {'shortlived', 2, {token = 'T1'}})
     t.assert_equals(res.token, 'T1')
     fiber.sleep(3)
     local err = call_error(g.caller, RELEASE, {'shortlived', 'T1'},
@@ -459,7 +521,7 @@ function g.test_release_expired_lock_reports_not_found()
              ('the message must say why: %s'):format(err.message))
     t.assert_equals(row_of(g.rw, 'shortlived').token, 'T1',
                     'no janitor: the dead row is left in place')
-    local res2 = g.caller:call(ACQUIRE, {'shortlived', TTL, 'T2'})
+    local res2 = g.caller:call(ACQUIRE, {'shortlived', TTL, {token = 'T2'}})
     t.assert_equals(res2.token, 'T2', 'the expired name is free to take')
     g.caller:call(RELEASE, {'shortlived', 'T2'})
 end
@@ -468,13 +530,13 @@ end
 -- with an artificial old clock value instead of waiting: the token of
 -- a dead lock is not honoured.
 function g.test_acquire_takes_over_an_expired_lock()
-    g.caller:call(ACQUIRE, {'dead', TTL, 'T1'})
+    g.caller:call(ACQUIRE, {'dead', TTL, {token = 'T1'}})
     g.rw:eval([[
         box.space.dlm_locks:put({'dead', 'T1', 1, 1})
     ]])
     t.assert_equals(row_of(g.rw, 'dead').token, 'T1',
                     'the dead row is still in the space')
-    local res = g.caller:call(ACQUIRE, {'dead', TTL, 'T2'})
+    local res = g.caller:call(ACQUIRE, {'dead', TTL, {token = 'T2'}})
     t.assert_equals(res.token, 'T2', 'the expired name is taken over')
     t.assert_equals(row_of(g.rw, 'dead').token, 'T2')
     g.caller:call(RELEASE, {'dead', 'T2'})
@@ -483,7 +545,7 @@ end
 -- test_release_superseded_token_reports_stale_token checks that the
 -- old holder is fenced out after a takeover.
 function g.test_release_superseded_token_reports_stale_token()
-    g.caller:call(ACQUIRE, {'superseded', TTL, 'T2'})
+    g.caller:call(ACQUIRE, {'superseded', TTL, {token = 'T2'}})
     local err = call_error(g.caller, RELEASE, {'superseded', 'T1'},
                            'STALE_TOKEN', 4)
     t.assert(err.message:find('superseded') ~= nil,
@@ -493,50 +555,69 @@ function g.test_release_superseded_token_reports_stale_token()
     g.caller:call(RELEASE, {'superseded', 'T2'})
 end
 
--- test_argument_errors_report_over_the_wire checks the validation
--- bounds through CALL: name, token, ttl and arity are all refused
--- before any row is touched, and ttl has no default and no upper
--- bound.
+-- test_argument_errors_report_over_the_wire checks that name, ttl, the
+-- options map and the argument count are refused over CALL at once and
+-- before a row is touched, and that neither ttl nor timeout is clamped.
 function g.test_argument_errors_report_over_the_wire()
     local bad = {
-        {ACQUIRE, {'', TTL, 'T1'}},
-        {ACQUIRE, {LONG_NAME, TTL, 'T1'}},
-        {ACQUIRE, {'arity1'}},
-        {ACQUIRE, {'arity4', TTL, 'T1', 'extra'}},
-        {ACQUIRE, {'badtoken', TTL, ''}},
-        {ACQUIRE, {'badtoken', TTL, LONG_TOKEN}},
-        {ACQUIRE, {'badttl', box.NULL, 'T1'}},   -- The ttl is never optional.
-        {ACQUIRE, {'badttl', 0, 'T1'}},
-        {ACQUIRE, {'badttl', 30.5, 'T1'}},
-        {ACQUIRE, {'badttl', 'thirty', 'T1'}},
-        {ACQUIRE, {'badtoken', TTL, 7}},
-        {RELEASE, {'arity1'}},
-        {RELEASE, {'arity3', 'T1', 'extra'}},
-        {RELEASE, {'badtoken', LONG_TOKEN}},
+        {'name empty', ACQUIRE, {'', TTL, {token = 'T1'}}},
+        {'name too long', ACQUIRE, {LONG_NAME, TTL, {token = 'T1'}}},
+        {'one argument', ACQUIRE, {'arity1'}},
+        {'four arguments', ACQUIRE, {'arity4', TTL, {token = 'T1'}, 'extra'}},
+        {'ttl is a wire NULL', ACQUIRE, {'badttl', box.NULL, {token = 'T1'}}},
+        {'ttl 0', ACQUIRE, {'badttl', 0, {token = 'T1'}}},
+        {'ttl fractional', ACQUIRE, {'badttl', 30.5, {token = 'T1'}}},
+        {'ttl a string', ACQUIRE, {'badttl', 'thirty', {token = 'T1'}}},
+        {'token empty', ACQUIRE, {'badtoken', TTL, {token = ''}}},
+        {'token too long', ACQUIRE, {'badtoken', TTL, {token = LONG_TOKEN}}},
+        {'token a number', ACQUIRE, {'badtoken', TTL, {token = 7}}},
+        -- The options map accepts token and timeout, nothing else, and
+        -- neither of them takes a value outside its contract. A wire
+        -- NULL is a value, not an absence, in a map value and in the
+        -- options argument position alike.
+        {'options is a token string', ACQUIRE, {'badopts', TTL, 'T1'}},
+        {'options is a long string', ACQUIRE, {'badopts', TTL, LONG_TOKEN}},
+        {'options is a number', ACQUIRE, {'badopts', TTL, 7}},
+        {'options is a boolean', ACQUIRE, {'badopts', TTL, true}},
+        {'options is an array part', ACQUIRE, {'badopts', TTL, {'token'}}},
+        {'option key mistyped', ACQUIRE, {'badopts', TTL, {tiemout = 5}}},
+        {'option token is NULL', ACQUIRE, {'badopts', TTL, {token = box.NULL}}},
+        {'option timeout is NULL', ACQUIRE, {'badopts', TTL, {timeout = box.NULL}}},
+        {'options argument is NULL', ACQUIRE, {'badopts', TTL, box.NULL}},
+        {'timeout negative', ACQUIRE, {'badopts', TTL, {timeout = -1}}},
+        {'timeout fractional', ACQUIRE, {'badopts', TTL, {timeout = 0.5}}},
+        {'timeout a string', ACQUIRE, {'badopts', TTL, {timeout = '30'}}},
+        {'timeout a boolean', ACQUIRE, {'badopts', TTL, {timeout = true}}},
+        {'release one argument', RELEASE, {'arity1'}},
+        {'release three arguments', RELEASE, {'arity3', 'T1', 'extra'}},
+        {'release token too long', RELEASE, {'badtoken', LONG_TOKEN}},
     }
     for _, probe in ipairs(bad) do
-        call_error(g.caller, probe[1], probe[2], 'ILLEGAL_PARAMS', 1)
+        local _, elapsed = timed_error(g.caller, probe[2], probe[3],
+                                       'ILLEGAL_PARAMS', 1)
+        assert_at_once(elapsed, ('%s on %s'):format(probe[1], probe[2]))
     end
-    t.assert_equals(row_of(g.rw, 'arity1'), nil, 'nothing was written')
-    t.assert_equals(row_of(g.rw, 'badttl'), nil)
-    t.assert_equals(row_of(g.rw, 'badtoken'), nil)
+    for _, name in ipairs({'arity1', 'badttl', 'badtoken', 'badopts'}) do
+        t.assert_equals(row_of(g.rw, name), nil,
+                        ('%s: a rejected CALL writes no row'):format(name))
+    end
 
-    g.caller:call(ACQUIRE, {MAX_NAME, TTL, MAX_TOKEN})
+    g.caller:call(ACQUIRE, {MAX_NAME, TTL, {token = MAX_TOKEN}})
     g.caller:call(RELEASE, {MAX_NAME, MAX_TOKEN})
     -- A long lease is taken as asked: nothing is clamped here.
-    g.caller:call(ACQUIRE, {'longttl', 30 * 24 * 3600, 'T1'})
+    g.caller:call(ACQUIRE, {'longttl', 30 * 24 * 3600, {token = 'T1'}})
     g.caller:call(RELEASE, {'longttl', 'T1'})
 end
 
 -- test_typed_errors_survive_the_wire checks that every kind arrives
 -- with its type and code intact through IPROTO.
 function g.test_typed_errors_survive_the_wire()
-    g.caller:call(ACQUIRE, {'typed', TTL, 'T1'})
+    g.caller:call(ACQUIRE, {'typed', TTL, {token = 'T1'}})
     local probes = {
-        {'IN_USE', 2, ACQUIRE, {'typed', TTL, 'T2'}},
+        {'IN_USE', 2, ACQUIRE, {'typed', TTL, {token = 'T2'}}},
         {'NOT_FOUND', 3, RELEASE, {'absent-typed', 'T1'}},
         {'STALE_TOKEN', 4, RELEASE, {'typed', 'T2'}},
-        {'ILLEGAL_PARAMS', 1, ACQUIRE, {'typed', 0, 'T1'}},
+        {'ILLEGAL_PARAMS', 1, ACQUIRE, {'typed', 0, {token = 'T1'}}},
         {'ILLEGAL_PARAMS', 1, RELEASE, {'typed'}},
     }
     for _, probe in ipairs(probes) do
@@ -572,9 +653,9 @@ end
 -- granted account gets the denial -- not the not-defined answer --
 -- for names outside its grant.
 function g.test_ungranted_user_is_denied_before_anything_else()
-    g.caller:call(ACQUIRE, {'fenced', TTL, 'T1'})
+    g.caller:call(ACQUIRE, {'fenced', TTL, {token = 'T1'}})
     for _, probe in ipairs({
-        {ACQUIRE, {'fenced', TTL, 'T9'}},
+        {ACQUIRE, {'fenced', TTL, {token = 'T9'}}},
         {RELEASE, {'fenced', 'T1'}},
     }) do
         local err = call_error(g.stranger, probe[1], probe[2],
@@ -594,7 +675,7 @@ end
 -- checks the setuid contract: a config-granted CALL can change lock
 -- state but cannot read the space behind it.
 function g.test_granted_user_without_space_rights_writes_through_the_function()
-    g.caller:call(ACQUIRE, {'setuid', TTL, 'T1'})
+    g.caller:call(ACQUIRE, {'setuid', TTL, {token = 'T1'}})
     local ok, read_err = pcall(function()
         return g.caller.space.dlm_locks:select{}
     end)
@@ -611,7 +692,7 @@ end
 -- NOT_INITIALIZED, they do not fail as missing names.
 function g.test_free_window_reports_not_initialized()
     g.rw:eval('require("dlm").free()')
-    call_error(g.caller, ACQUIRE, {'gap', TTL, 'T1'}, 'NOT_INITIALIZED', 5)
+    call_error(g.caller, ACQUIRE, {'gap', TTL, {token = 'T1'}}, 'NOT_INITIALIZED', 5)
     call_error(g.caller, RELEASE, {'gap', 'T1'}, 'NOT_INITIALIZED', 5)
     for _, srv in ipairs({g.m1, g.m2}) do
         t.assert_equals(srv:eval([[
@@ -621,7 +702,7 @@ function g.test_free_window_reports_not_initialized()
         ]]), true, ('%s: free drops the space only'):format(srv.alias))
     end
     g.rw:eval('require("dlm").init()')
-    g.caller:call(ACQUIRE, {'gap', TTL, 'T1'})
+    g.caller:call(ACQUIRE, {'gap', TTL, {token = 'T1'}})
     g.caller:call(RELEASE, {'gap', 'T1'})
 end
 
@@ -630,7 +711,8 @@ end
 function g.test_free_and_init_are_idempotent()
     g.rw:eval('require("dlm").free(); require("dlm").init()')
     g.rw:eval('require("dlm").free(); require("dlm").init()')
-    t.assert_equals(g.caller:call(ACQUIRE, {'cycles', TTL, 'T1'}).token, 'T1')
+    local cycled = g.caller:call(ACQUIRE, {'cycles', TTL, {token = 'T1'}})
+    t.assert_equals(cycled.token, 'T1')
     g.caller:call(RELEASE, {'cycles', 'T1'})
 end
 
@@ -639,7 +721,7 @@ end
 -- read-only error, without leaving a row on the leader.
 function g.test_follower_refuses_writes_at_the_procedure()
     local cn = connect(g.follower, CALLER, CALLER_PASSWORD)
-    local err = call_error(cn, ACQUIRE, {'roproc', TTL, 'T1'},
+    local err = call_error(cn, ACQUIRE, {'roproc', TTL, {token = 'T1'}},
                            'ClientError', 7)
     t.assert(err.message:find('read%-only') ~= nil,
              ('the core read-only error is expected, got: %s')
@@ -662,6 +744,234 @@ function g.test_follower_init_and_free_report_read_only()
         return table.concat(out, ' ')
     ]])
     t.assert_equals(verdicts, 'true/READ_ONLY/6 true/READ_ONLY/6')
+end
+
+-- test_immediate_conflict_never_waits checks that an absent options map
+-- and a timeout of 0 both answer a conflict at once.
+function g.test_immediate_conflict_never_waits()
+    local holder = g.caller:call(ACQUIRE, {'nowait', TTL, {token = 'A'}})
+    t.assert_equals(holder.token, 'A')
+
+    local _, elapsed = timed_error(g.caller, ACQUIRE, {'nowait', TTL}, 'IN_USE', 2)
+    assert_at_once(elapsed, 'a conflict with no options map')
+    _, elapsed = timed_error(g.caller, ACQUIRE, {'nowait', TTL, {timeout = 0}},
+                             'IN_USE', 2)
+    assert_at_once(elapsed, 'a conflict with timeout 0')
+
+    t.assert_equals(row_of(g.rw, 'nowait').token, 'A', 'the holder keeps the row')
+    g.caller:call(RELEASE, {'nowait', 'A'})
+end
+
+-- test_the_wire_refuses_the_old_argument_shape checks that a token string
+-- or a mistyped option key is refused at once and writes no row.
+function g.test_the_wire_refuses_the_old_argument_shape()
+    local holder = g.caller:call(ACQUIRE, {'oldshape', TTL, {token = 'A'}})
+    t.assert_equals(holder.token, 'A')
+
+    local _, elapsed = timed_error(g.caller, ACQUIRE, {'oldshape', TTL, 'T1'},
+                                   'ILLEGAL_PARAMS', 1)
+    assert_at_once(elapsed, 'a token where the options map belongs')
+    _, elapsed = timed_error(g.caller, ACQUIRE, {'oldshape', TTL, {tiemout = 5}},
+                             'ILLEGAL_PARAMS', 1)
+    assert_at_once(elapsed, 'a mistyped option name')
+    _, elapsed = timed_error(g.caller, ACQUIRE, {'wire-free', TTL, 'T1'},
+                             'ILLEGAL_PARAMS', 1)
+    assert_at_once(elapsed, 'a token where the options map belongs, free name')
+
+    t.assert_equals(row_of(g.rw, 'wire-free'), nil, 'a refused CALL writes no row')
+    t.assert_equals(row_of(g.rw, 'oldshape').token, 'A', 'the held row is untouched')
+    g.caller:call(RELEASE, {'oldshape', 'A'})
+end
+
+-- test_a_release_wakes_a_waiter checks that the waiter takes a lock let
+-- go by hand on the poll-tick scale, not on the lease scale.
+function g.test_a_release_wakes_a_waiter()
+    local holder = g.caller:call(ACQUIRE, {'waited', TTL, {token = 'A'}})
+    t.assert_equals(holder.token, 'A')
+    local w = waiter({'waited', TTL, {token = 'W', timeout = 5}})
+    fiber.sleep(0.5)
+    g.caller:call(RELEASE, {'waited', 'A'})
+    local released_at = fiber.time()
+
+    local out = w.join()
+    w.cn:close()
+    t.assert(out.ok, ('the waiter must be granted, got: %s'):format(tostring(out.res)))
+    t.assert_equals(out.res.token, 'W')
+    t.assert(out.finished - released_at <= WAKE_SLACK,
+             ('the waiter woke %.3f s after the release, within %s s of it')
+             :format(out.finished - released_at, WAKE_SLACK))
+    t.assert_equals(row_of(g.rw, 'waited').token, 'W', 'the waiter holds the row')
+    call_error(g.caller, RELEASE, {'waited', 'A'}, 'STALE_TOKEN', 4)
+    g.caller:call(RELEASE, {'waited', 'W'})
+end
+
+-- test_an_expiry_wakes_a_waiter_without_a_release checks that the death
+-- of a lease is the wake-up: the takeover happens at the expiry, not at
+-- the waiter's own deadline.
+function g.test_an_expiry_wakes_a_waiter_without_a_release()
+    local holder = g.caller:call(ACQUIRE, {'dying', 2})
+    t.assert_equals(#holder.token, 36, 'the lease runs on a minted token')
+    local w = waiter({'dying', TTL, {token = 'W', timeout = 5}})
+
+    local out = w.join()
+    w.cn:close()
+    t.assert(out.ok, ('the waiter must take the dead lease, got: %s')
+             :format(tostring(out.res)))
+    t.assert(out.elapsed >= 1.8,
+             ('the takeover waits for the lease, only %.3f s passed')
+             :format(out.elapsed))
+    t.assert(out.elapsed <= 3,
+             ('the takeover wakes at the expiry, not at its deadline, %.3f s')
+             :format(out.elapsed))
+    t.assert_equals(row_of(g.rw, 'dying').token, 'W', 'the waiter holds the row')
+
+    call_error(g.caller, RELEASE, {'dying', holder.token}, 'STALE_TOKEN', 4)
+    local refreshed, elapsed = timed_ok(g.caller, ACQUIRE,
+                                       {'dying', TTL, {token = 'W', timeout = 5}})
+    t.assert_equals(refreshed.token, 'W')
+    assert_at_once(elapsed, 'a refresh by the holder itself')
+    g.caller:call(RELEASE, {'dying', 'W'})
+end
+
+-- test_a_waited_conflict_is_a_plain_in_use checks that running out of
+-- patience reports the immediate IN_USE at the deadline asked for, with
+-- the row left alone.
+function g.test_a_waited_conflict_is_a_plain_in_use()
+    local holder = g.caller:call(ACQUIRE, {'impatient', TTL, {token = 'A'}})
+    t.assert_equals(holder.token, 'A')
+    local err, elapsed = timed_error(g.caller, ACQUIRE,
+                                     {'impatient', TTL, {token = 'W', timeout = 1}},
+                                     'IN_USE', 2)
+    assert_deadline_kept(elapsed, 1, 1, 'a caller that waited and lost')
+    t.assert(err.message:find('impatient') ~= nil,
+             ('the message names the lock: %s'):format(err.message))
+    t.assert_equals(row_of(g.rw, 'impatient').token, 'A', 'waiting wrote nothing')
+
+    call_error(g.caller, RELEASE, {'impatient', 'W'}, 'STALE_TOKEN', 4)
+    g.caller:call(RELEASE, {'impatient', 'A'})
+end
+
+-- test_a_refresh_never_waits checks that a caller holding the lease is
+-- never made to wait behind itself, however much patience it carries.
+function g.test_a_refresh_never_waits()
+    local holder = g.caller:call(ACQUIRE, {'selfwait', TTL, {token = 'A'}})
+    t.assert_equals(holder.token, 'A')
+    local before = row_of(g.rw, 'selfwait')
+
+    local refreshed, elapsed = timed_ok(g.caller, ACQUIRE,
+                                        {'selfwait', TTL, {token = 'A', timeout = 10}})
+    t.assert_equals(refreshed.token, 'A')
+    assert_at_once(elapsed, 'a refresh carrying a long patience')
+    local after = row_of(g.rw, 'selfwait')
+    t.assert(after.expires_at > before.expires_at,
+             'the refresh still moved the expiry it was asked to move')
+    t.assert_equals(after.acquired_at, before.acquired_at)
+    g.caller:call(RELEASE, {'selfwait', 'A'})
+end
+
+-- test_concurrent_waiters_have_one_winner checks that the wait queues
+-- nobody: one waiter wins the race, the rest are refused at their own
+-- deadlines.
+function g.test_concurrent_waiters_have_one_winner()
+    local holder = g.caller:call(ACQUIRE, {'race', TTL, {token = 'A'}})
+    t.assert_equals(holder.token, 'A')
+    local waiting = {}
+    for _, token in ipairs({'W1', 'W2', 'W3'}) do
+        waiting[#waiting + 1] = waiter({'race', TTL, {token = token, timeout = 5}})
+    end
+    fiber.sleep(0.5)
+    g.caller:call(RELEASE, {'race', 'A'})
+
+    local granted, refused = {}, {}
+    for _, w in ipairs(waiting) do
+        local out = w.join()
+        w.cn:close()
+        if out.ok then
+            granted[#granted + 1] = out
+        else
+            refused[#refused + 1] = out
+        end
+    end
+    t.assert_equals(#granted, 1, 'exactly one waiter may take the lock')
+    t.assert_equals(granted[1].res.token, row_of(g.rw, 'race').token,
+                    'the granted waiter is the one holding the row')
+    t.assert_equals(#refused, 2, 'the other two are refused')
+    for _, out in ipairs(refused) do
+        assert_wire_error(out.res, 'IN_USE', 2)
+        assert_deadline_kept(out.elapsed, 5, 2, 'a waiter that lost the race')
+    end
+    g.caller:call(RELEASE, {'race', granted[1].res.token})
+end
+
+-- test_a_missing_space_ends_a_wait_at_once checks that a waiter is not
+-- held by a service whose storage is gone: NOT_INITIALIZED precedes any
+-- waiting.
+function g.test_a_missing_space_ends_a_wait_at_once()
+    g.rw:eval('require("dlm").free()')
+    local _, elapsed = timed_error(g.caller, ACQUIRE,
+                                   {'gapwait', TTL, {token = 'W', timeout = 5}},
+                                   'NOT_INITIALIZED', 5)
+    assert_at_once(elapsed, 'a waiter with no space behind it')
+
+    g.rw:eval('require("dlm").init()')
+    local granted = g.caller:call(ACQUIRE, {'gapwait', TTL, {token = 'W', timeout = 5}})
+    t.assert_equals(granted.token, 'W', 'the surface answers again after init')
+    g.caller:call(RELEASE, {'gapwait', 'W'})
+end
+
+-- test_a_follower_waits_and_reports_the_same checks that the wait is
+-- local to the instance that got the CALL: a follower polls the copy it
+-- can read, and nothing is routed.
+function g.test_a_follower_waits_and_reports_the_same()
+    local holder = g.caller:call(ACQUIRE, {'fwaiting', TTL, {token = 'A'}})
+    t.assert_equals(holder.token, 'A')
+    wait_until(function()
+        return row_of(g.follower, 'fwaiting') ~= nil
+    end, 'the held row to reach the follower')
+
+    local cn = connect(g.follower, CALLER, CALLER_PASSWORD)
+    local _, elapsed = timed_error(cn, ACQUIRE,
+                                   {'fwaiting', TTL, {token = 'W', timeout = 1}},
+                                   'IN_USE', 2)
+    assert_deadline_kept(elapsed, 1, 1, 'a waiter on the follower')
+
+    local err, write_elapsed = timed_error(
+        cn, ACQUIRE, {'fwriting', TTL, {token = 'W', timeout = 1}},
+        'ClientError', 7)
+    assert_at_once(write_elapsed, 'a follower polling towards a write it may not make')
+    t.assert(err.message:find('read%-only') ~= nil,
+             ('the core read-only error is expected, got: %s'):format(err.message))
+    cn:close()
+
+    local held = row_of(g.rw, 'fwaiting')
+    t.assert_equals(held.token, 'A', 'the row on the leader is untouched')
+    t.assert_equals(row_of(g.rw, 'fwriting'), nil, 'the follower wrote nothing')
+    g.caller:call(RELEASE, {'fwaiting', 'A'})
+end
+
+-- test_an_orphaned_waiter_still_takes_the_lock pins a core behavior the
+-- wait leans on: a CALL keeps running after the client goes away, so a
+-- waiter whose answer was lost can still win the lock. A Tarantool that
+-- starts cancelling CALLs on disconnect fails here.
+function g.test_an_orphaned_waiter_still_takes_the_lock()
+    local holder = g.caller:call(ACQUIRE, {'orphan', 2, {token = 'A'}})
+    t.assert_equals(holder.token, 'A')
+    local w = waiter({'orphan', TTL, {token = 'W', timeout = 4}})
+    fiber.sleep(1)
+    w.cn:close()
+
+    wait_until(function()
+        local row = row_of(g.rw, 'orphan')
+        return row ~= nil and row.token == 'W'
+    end, 'the orphaned waiter to take the dead lease', 2)
+    local row = row_of(g.rw, 'orphan')
+    t.assert_equals(row.expires_at - row.acquired_at, TTL,
+                    'the grant an orphan wins obeys the ttl it asked for')
+
+    -- That CALL has no client left to answer.
+    local out = w.join()
+    t.assert(not out.ok, 'the orphaned CALL has nobody to answer')
+    g.caller:call(RELEASE, {'orphan', 'W'})
 end
 
 -- The failover suite runs its own cluster without a voter: either
@@ -688,7 +998,7 @@ end)
 -- new writes complete there.
 function gf.test_failover_keeps_the_lock_table()
     local cn = connect(gf.rw, CALLER, CALLER_PASSWORD)
-    t.assert_equals(cn:call(ACQUIRE, {'carry', 3600, 'T1'}).token, 'T1')
+    t.assert_equals(cn:call(ACQUIRE, {'carry', 3600, {token = 'T1'}}).token, 'T1')
     cn:close()
 
     wait_until(function()
@@ -704,10 +1014,10 @@ function gf.test_failover_keeps_the_lock_table()
                     'the survivor must not have re-registered anything')
 
     local cn2 = connect(gf.standby, CALLER, CALLER_PASSWORD)
-    local row = cn2:call(ACQUIRE, {'carry', 3600, 'T1'})
+    local row = cn2:call(ACQUIRE, {'carry', 3600, {token = 'T1'}})
     t.assert_equals(row.token, 'T1', 'the token still fences on the new leader')
-    call_error(cn2, ACQUIRE, {'carry', 3600, 'T2'}, 'IN_USE', 2)
-    local res = cn2:call(ACQUIRE, {'fresh-after-failover', 3600, box.NULL})
+    call_error(cn2, ACQUIRE, {'carry', 3600, {token = 'T2'}}, 'IN_USE', 2)
+    local res = cn2:call(ACQUIRE, {'fresh-after-failover', 3600})
     t.assert_equals(#res.token, 36, 'minting works on the new leader')
     t.assert(cn2:call(RELEASE, {'carry', 'T1'}) == nil)
     cn2:call(RELEASE, {'fresh-after-failover', res.token})
@@ -739,7 +1049,7 @@ function gl.test_lone_instance_refuses_sync_writes()
         return box.space._vspace.index.name:get{'dlm_locks'}[6].is_sync
     ]]), true, 'the space is declared sync even here')
 
-    local err = call_error(solo.net_box, ACQUIRE, {'lonely', TTL, 'T1'},
+    local err = call_error(solo.net_box, ACQUIRE, {'lonely', TTL, {token = 'T1'}},
                            'ClientError', 227)
     t.assert(err.message:find('synchronous transaction queue') ~= nil,
              ('the unclaimed-queue error is expected, got: %s')
@@ -891,7 +1201,7 @@ function gd.test_surface_is_registered_after_promotion()
 
     -- The surface works again on the new master: a superuser CALL
     -- acquires and releases through the freshly registered functions.
-    local res = gd.standby.net_box:call(ACQUIRE, {'deferred', TTL, 'T1'})
+    local res = gd.standby.net_box:call(ACQUIRE, {'deferred', TTL, {token = 'T1'}})
     t.assert_equals(res.token, 'T1')
     gd.standby.net_box:call(RELEASE, {'deferred', 'T1'})
 end
