@@ -47,6 +47,19 @@ environment and records the output in the review.
   never creates users, roles or grants, so a test's CALLer account
   gets its EXECUTE on the stored procedures from the cluster config
   (`credentials.users.<name>.privileges`).
+- The single-node fixtures parse the documented configuration instead
+  of restating it: `test/integration/cluster_fixture.lua` scans
+  README.md for the fenced YAML block naming instance `solo`, appends
+  luatest's own superuser to the decoded config (the documented example
+  declares no superuser and the harness consoles instances through
+  eval), `single_node_test.lua` boots that config unchanged, and the
+  `dlm_single_node_no_election` group of `wire_test.lua` boots it with
+  `replication.failover` removed as the negative control. Editing the
+  README block is a change to the tested configuration.
+- Integration suites build on that same module: it holds the repository
+  root, the cluster lifecycle (`setsearchroot = false`, a directory
+  under the repository), and the net.box probes that pin a wire answer.
+  A new suite uses it rather than copying the helpers.
 - The role registers only on entering read-write (apply() defers on a
   follower, the `box.status` watcher registers a promoted one). A
   surface dropped while the instance stays read-write stays dropped:

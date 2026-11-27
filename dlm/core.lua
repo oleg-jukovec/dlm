@@ -180,7 +180,9 @@ local READ_CONFIRMED = box.txn_isolation_level.READ_CONFIRMED
 
 -- Every mutation is exactly one transaction: read-confirmed isolation
 -- plus the sync flag. Nothing else runs inside, and the body never
--- yields between the read and the write.
+-- yields between the read and the write. transact itself decides
+-- nothing about what a raised error means: it hands the very object
+-- back, and the caller classifies it.
 local function transact(mutation)
     box.begin({
         txn_isolation = READ_CONFIRMED,
@@ -199,6 +201,49 @@ local function transact(mutation)
     -- Box.commit() may itself raise: MVCC conflict, sync-queue error.
     box.commit()
     return result[2]
+end
+
+local TRANSACTION_CONFLICT = box.error.TRANSACTION_CONFLICT
+
+-- is_conflict tells a conflict abort apart from every other error the
+-- core can hand back. A conflict is a lost attempt rather than an
+-- answer: the aborted transaction's read view predates the write that
+-- invalidated it, so re-reading and re-deciding against the newer
+-- committed state is what the service owes the caller. Token fencing
+-- makes a re-run safe: whatever the fresh read decides is what the
+-- caller gets, and an expired corpse stays inert as always.
+--
+-- The abort reaches Lua as a box error object, whose type() reports
+-- cdata rather than table, so the code is what identifies it either
+-- way -- unlike dlm's own kinds, which are tables counted in a scheme of
+-- their own. A value that cannot carry a code is refused without being
+-- indexed. The sync-queue failure class is not a conflict and stays the
+-- caller's to see.
+local function is_conflict(err)
+    if type(err) ~= 'cdata' and type(err) ~= 'table' then
+        return false
+    end
+    return err.code == TRANSACTION_CONFLICT
+end
+
+-- one_shot_write runs a mutation that spends no patience. Its
+-- conflict-aborted attempt gets exactly one re-run; a second identical
+-- abort reaches the caller as the core error it is, because inventing
+-- an outcome for a write that waited on nothing is worse than
+-- reporting what the engine said.
+local function one_shot_write(mutation)
+    local ok, outcome = pcall(transact, mutation)
+    if ok then
+        return outcome
+    end
+    if not is_conflict(outcome) then
+        error(outcome, 0)
+    end
+    ok, outcome = pcall(transact, mutation)
+    if not ok then
+        error(outcome, 0)
+    end
+    return outcome
 end
 
 -- init creates the one space lock state lives in. It registers
@@ -272,6 +317,22 @@ local function attempt(space, name, ttl, token)
     end)
 end
 
+-- acquire_attempt classifies how one attempt of the patience loop
+-- ended: the grant table, or the expiry of the row the attempt lost to,
+-- or nil plus the conflict abort it lost to. A conflict hands back no
+-- expiry: an aborted read view says nothing about who holds the lock
+-- now, so the caller that asked to wait wakes on the next poll tick.
+local function acquire_attempt(space, name, ttl, token)
+    local ok, outcome = pcall(attempt, space, name, ttl, token)
+    if ok then
+        return outcome
+    end
+    if not is_conflict(outcome) then
+        error(outcome, 0)
+    end
+    return nil, outcome
+end
+
 -- acquire takes the lock or reports why not. It returns
 -- {token = <effective token>}.
 --
@@ -280,24 +341,63 @@ end
 -- conflict. `opts.timeout` bounds how long a conflicting call repeats
 -- its decision in its own CALL fiber, one request in flight and the
 -- service keeping no waiter state, before it reports IN_USE; an absent
--- timeout and 0 make exactly one attempt.
+-- timeout and 0 make a single decision, save the one re-run that
+-- decision is owed when its transaction aborts on a conflict. A
+-- conflict abort never reaches a caller that asked to wait, and a
+-- caller without patience reports IN_USE unless the re-run aborted
+-- identically, which is the core's own error to hand back.
 function core.acquire(...)
     local name, ttl, opts = core.validate_acquire(...)
     local space = space_or_raise()
     local token = opts.token
     local timeout = opts.timeout or 0
     local deadline = fiber.clock() + timeout
+    -- A caller without patience is a one-shot write and gets the
+    -- one_shot_write rule: one re-run of a conflict-aborted attempt, a
+    -- second identical abort reported. A caller that asked to wait
+    -- spends its patience instead, and a conflict abort never reaches
+    -- it: patience exhaustion answers IN_USE however the last attempt
+    -- ended.
+    local one_shot = timeout == 0
+    local aborted_run = 0
     while true do
-        local outcome = attempt(space, name, ttl, token)
-        if outcome.held_until == nil then
-            return outcome
+        local outcome, abort = acquire_attempt(space, name, ttl, token)
+        if outcome == nil then
+            aborted_run = aborted_run + 1
+        else
+            aborted_run = 0
+            if outcome.held_until == nil then
+                return outcome
+            end
         end
         local now = fiber.clock()
-        if now >= deadline then
+        local wake_at
+        if now < deadline then
+            -- A caller that asked to wait tries again at the earliest of
+            -- the next poll tick, its own deadline and the expiry of the
+            -- row it lost to.
+            wake_at = core.wake_at(now, deadline,
+                                   outcome ~= nil and outcome.held_until or math.huge)
+        elseif not one_shot or aborted_run == 0 then
+            -- Patience is over: the caller reports the conflict it
+            -- waited through, and a caller that asked to wait never
+            -- hands a conflict abort to its own CALLer.
             in_use(name, timeout)
+        elseif aborted_run > 1 then
+            -- The one re-run a write without patience is owed has
+            -- already run and aborted identically, and no patience was
+            -- asked for to spend on a third: the core error is the
+            -- honest answer rather than an outcome the service invents.
+            error(abort, 0)
+        else
+            -- The owed re-run waits a whole poll tick on purpose. The
+            -- transaction that invalidated the aborted attempt may still
+            -- be in flight, and re-running straight into it is a second
+            -- loss at the same instant, which is what the wake rule is
+            -- there to avoid.
+            wake_at = now + POLL_INTERVAL
         end
-        local wake_at = core.wake_at(now, deadline, outcome.held_until)
-        if wake_at > now then
+        if wake_at ~= nil and wake_at > now then
             fiber.sleep(wake_at - now)
         end
     end
@@ -309,7 +409,7 @@ function core.release(...)
     core.validate_release(...)
     local name, token = ...
     local space = space_or_raise()
-    return transact(function()
+    return one_shot_write(function()
         local row = space:get({name})
         if row == nil then
             return errors.new(errors.NOT_FOUND,

@@ -25,6 +25,43 @@ Enable the role in the Tarantool 3 instance config:
 roles: [roles.dlm]
 ```
 
+## Single-node cluster
+
+The smallest deployment that runs DLM is a single instance with an
+election: it self-elects at bootstrap, owns the
+synchronous-transaction queue and serves every lock operation. Lock
+state lives in that instance's WAL and snapshot, so the locks survive
+restarting the solo instance. The example enables the MVCC engine,
+which the lock decisions read through, and grants a CALLer EXECUTE on
+the two stored procedures.
+
+```yaml
+credentials:
+  users:
+    app_user:
+      password: secret
+      privileges:
+        - permissions: [execute]
+          functions: [dlm.acquire, dlm.release]
+
+replication:
+  failover: election
+
+database:
+  use_mvcc_engine: true
+
+groups:
+  storage:
+    replicasets:
+      replicaset-001:
+        instances:
+          solo:
+            roles: [roles.dlm]
+            iproto:
+              listen:
+                - uri: '127.0.0.1:3301'
+```
+
 ## Two ways to use it
 
 There is one lock state and two entry points to it. They serve the
@@ -151,8 +188,11 @@ other outcome is an error.
 - An expired lock is free to take; its row may linger until the next
   acquire replaces it.
 - Lock state is written synchronously (`is_sync`), so it survives an
-  RW failover. The service therefore needs a real replicaset: on a
-  lone instance the core refuses every lock write.
+  RW failover. The service needs an elected read-write master owning
+  the synchronous-transaction queue; with `replication.failover:
+  election` even a single instance is such a master. Its decisions run
+  under read-confirmed isolation, so the lock service relies on the
+  MVCC engine, which the single-node example enables.
 - Calls run where they arrive. A write on a follower fails with a core
   error; DLM neither redirects nor retries. A waiting `acquire` on a
   follower polls the replica it can read and reports `IN_USE` at its

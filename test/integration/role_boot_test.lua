@@ -18,17 +18,9 @@ local yaml = require('yaml')
 local cbuilder = require('luatest.cbuilder')
 local cluster = require('luatest.cluster')
 
-local g = t.group('dlm_role_boot')
+local fixture = require('test.integration.cluster_fixture')
 
--- The repository root is taken from this file's path, not from the cwd.
-local this_file = debug.getinfo(1, 'S').source:sub(2)
-if this_file:sub(1, 1) ~= '/' then
-    this_file = fio.cwd() .. '/' .. this_file
-end
-local repo_root = this_file:match('^(.*)/test/integration/.*$')
-if repo_root == nil then
-    error(('cannot find repository root from %s'):format(this_file))
-end
+local g = t.group('dlm_role_boot')
 
 -- The module name in the config and the identity the role installs as.
 local ROLE_MODULE = 'roles.dlm'
@@ -36,7 +28,8 @@ local ROLE_MODULE = 'roles.dlm'
 -- An installed module shows up in debug.getinfo() as '@' followed by its
 -- absolute path inside the installed tree.
 local installed_role_source =
-    '@' .. fio.pathjoin(repo_root, '.rocks', 'share', 'tarantool', 'roles', 'dlm.lua')
+    '@' .. fio.pathjoin(fixture.repo_root, '.rocks', 'share', 'tarantool',
+                        'roles', 'dlm.lua')
 
 -- The version string the started instance must report, proving that
 -- `require('dlm')` resolves too; the runner reads it from the source
@@ -127,11 +120,7 @@ end
 -- its directory. The caller must store the cluster on the group before
 -- start() so that a dying boot is still stopped by after_all.
 local function start_boot_cluster(name)
-    local dir = fio.pathjoin(repo_root, 'tmp', name)
-    if fio.path.exists(dir) then
-        fio.rmtree(dir)
-    end
-    fio.mktree(dir)
+    local dir = fixture.fresh_dir(name)
     local c = cluster:new(boot_config(), {setsearchroot = false},
         {dir = dir, auto_cleanup = false})
     return c, dir
