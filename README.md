@@ -62,6 +62,65 @@ groups:
                 - uri: '127.0.0.1:3301'
 ```
 
+## Replicaset cluster
+
+The shape DLM is meant to run in: one storage group, one replicaset,
+three instances of it, the role enabled on each. The election makes one
+of the three the read-write master at a time; the lock table replicates
+to all three, so any instance answers lock reads and one answers lock
+writes. No instance is the designated writer: which one takes the
+writes is the election's choice at bootstrap and again after a
+failover. The `replicator` credential and its advertised peer login are
+what let the replicas join the replicaset: a solo instance has no peer
+to join from and needs neither. With three instances the default
+quorums are two, so the service elects a new read-write master and
+keeps taking lock writes through the loss of one instance; below a
+majority no instance is writable.
+
+```yaml
+credentials:
+  users:
+    replicator:
+      password: secret
+      roles: [replication]
+    app_user:
+      password: secret
+      privileges:
+        - permissions: [execute]
+          functions: [dlm.acquire, dlm.release]
+
+replication:
+  failover: election
+
+database:
+  use_mvcc_engine: true
+
+groups:
+  storage:
+    replicasets:
+      replicaset-001:
+        iproto:
+          advertise:
+            peer:
+              login: replicator
+        instances:
+          dlm-1:
+            roles: [roles.dlm]
+            iproto:
+              listen:
+                - uri: '127.0.0.1:3311'
+          dlm-2:
+            roles: [roles.dlm]
+            iproto:
+              listen:
+                - uri: '127.0.0.1:3312'
+          dlm-3:
+            roles: [roles.dlm]
+            iproto:
+              listen:
+                - uri: '127.0.0.1:3313'
+```
+
 ## Two ways to use it
 
 There is one lock state and two entry points to it. They serve the
@@ -192,11 +251,16 @@ other outcome is an error.
   the synchronous-transaction queue; with `replication.failover:
   election` even a single instance is such a master. Its decisions run
   under read-confirmed isolation, so the lock service relies on the
-  MVCC engine, which the single-node example enables.
+  MVCC engine, which both examples enable.
 - Calls run where they arrive. A write on a follower fails with a core
-  error; DLM neither redirects nor retries. A waiting `acquire` on a
-  follower polls the replica it can read and reports `IN_USE` at its
-  deadline; nothing about a wait is routed or kept by the service.
+  error; DLM neither redirects nor retries. A read on a follower answers
+  from that instance's own confirmed copy, so it is as fresh as
+  replication has made it: a lock the master just took may not be
+  visible there yet. A waiting `acquire` on a follower polls that same
+  copy: for a lock the copy shows held the wait runs to the caller's
+  own deadline and reports `IN_USE`; for a lock the copy shows free the
+  read-only core error comes at once. Nothing about a wait is routed or
+  kept by the service.
 
 ### Access
 

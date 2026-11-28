@@ -47,15 +47,30 @@ environment and records the output in the review.
   never creates users, roles or grants, so a test's CALLer account
   gets its EXECUTE on the stored procedures from the cluster config
   (`credentials.users.<name>.privileges`).
-- The single-node fixtures parse the documented configuration instead
-  of restating it: `test/integration/cluster_fixture.lua` scans
-  README.md for the fenced YAML block naming instance `solo`, appends
-  luatest's own superuser to the decoded config (the documented example
-  declares no superuser and the harness consoles instances through
-  eval), `single_node_test.lua` boots that config unchanged, and the
-  `dlm_single_node_no_election` group of `wire_test.lua` boots it with
-  `replication.failover` removed as the negative control. Editing the
-  README block is a change to the tested configuration.
+- The example-booted fixtures parse the documented configurations
+  instead of restating them: `test/integration/cluster_fixture.lua`
+  scans README.md for the fenced YAML block naming instance `solo` (one
+  instance) and for the fenced YAML block declaring exactly three
+  instances, appends luatest's own superuser to the decoded config (the
+  documented examples declare no superuser and the harness consoles
+  instances through eval), `single_node_test.lua` and
+  `replicaset_test.lua` boot their block unchanged, and the
+  `dlm_single_node_no_election` group of `wire_test.lua` boots the
+  single-node block with `replication.failover` removed as the negative
+  control. Editing either README block is a change to the tested
+  configuration. Each documented example declares its own listen URIs
+  (the single-node block `3301`, the replicaset block `3311..3313`):
+  ports are host-global and every cluster boots through one fixture,
+  so a copied port range would make two examples fight over a port.
+- An example-booted suite carries no test-only tuning: no
+  `election_timeout`, `synchro_quorum` or `synchro_timeout` override
+  belongs in a README block, and `single_node_test.lua` and
+  `replicaset_test.lua` wait a failover out through `fixture.wait_until`
+  on the example's defaults. In those suites an instance that has to die
+  is killed with `kill(9)`, not stopped, so a clean leadership handover
+  cannot stand in for the failure being pinned. A failover pin reads
+  writability off `box.info.ro`: `box.info.synchro.queue.owner` keeps
+  naming the old owner while an instance is a follower.
 - Integration suites build on that same module: it holds the repository
   root, the cluster lifecycle (`setsearchroot = false`, a directory
   under the repository), and the net.box probes that pin a wire answer.

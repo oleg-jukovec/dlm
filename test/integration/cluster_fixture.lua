@@ -1,8 +1,8 @@
 --- The fixture the integration suites share: the cluster lifecycle
 --- luatest.cluster needs, the net.box helpers that pin a wire answer,
---- and the single-node example README.md documents. Suites build their
+--- and the example deployments README.md documents. Suites build their
 --- own topology with these; what stays here is what must stay the same
---- everywhere, starting with the documented configuration itself.
+--- everywhere, starting with the documented configurations themselves.
 local t = require('luatest')
 local fiber = require('fiber')
 local fio = require('fio')
@@ -110,19 +110,26 @@ function fixture.timed_call(cn, name, args)
     return {ok = ok, res = res, elapsed = finished - started, finished = finished}
 end
 
--- registration_passes counts the role's registration lines in an
--- instance log. One line per pass makes a pass the role had no reason to
--- run visible even when the schema already looked right.
-function fixture.registration_passes(srv)
+-- count_log_lines counts the lines of an instance log holding a fixed
+-- substring. A line must be counted, not just found: a line one phase
+-- wrote must not be mistaken for one a later phase wrote.
+function fixture.count_log_lines(srv, needle)
     local count = 0
     local file = assert(io.open(srv.log_file, 'r'))
     for line in file:lines() do
-        if line:find('dlm role applied on the RW instance', 1, true) then
+        if line:find(needle, 1, true) then
             count = count + 1
         end
     end
     assert(file:close())
     return count
+end
+
+-- registration_passes counts the role's registration lines in an
+-- instance log. One line per pass makes a pass the role had no reason to
+-- run visible even when the schema already looked right.
+function fixture.registration_passes(srv)
+    return fixture.count_log_lines(srv, 'dlm role applied on the RW instance')
 end
 
 -- names_a_solo_instance tells whether a decoded config declares an
@@ -144,16 +151,15 @@ local function names_a_solo_instance(cfg)
     return false
 end
 
--- single_node_example returns the single fenced YAML block of README.md
--- that names instance `solo`. A suite that cannot find exactly one such
--- block has no documented configuration to test, so it fails here
--- rather than inventing one.
-function fixture.single_node_example()
+-- fenced_yaml_blocks decodes every fenced YAML block of README.md and
+-- returns the ones `accepts` accepts, in document order. One scanner for
+-- all the documented examples, so a fix to it lands at once.
+local function fenced_yaml_blocks(accepts)
     local file = assert(io.open(fio.pathjoin(repo_root, 'README.md'), 'r'))
     local lines = file:read('*a'):split('\n')
     assert(file:close())
 
-    local picked, picks, block = nil, 0, nil
+    local found, block = {}, nil
     for _, line in ipairs(lines) do
         if block == nil and line:match('^```yaml%s*$') then
             block = {}
@@ -161,26 +167,63 @@ function fixture.single_node_example()
             if block ~= nil then
                 local cfg = yaml.decode(table.concat(block, '\n'))
                 block = nil
-                if names_a_solo_instance(cfg) then
-                    picks = picks + 1
-                    picked = cfg
+                if accepts(cfg) then
+                    found[#found + 1] = cfg
                 end
             end
         elseif block ~= nil then
             block[#block + 1] = line
         end
     end
-    t.assert_equals(picks, 1,
-                    'README.md must hold exactly one fenced YAML example naming instance `solo`')
-    return picked
+    return found
 end
 
--- add_harness_superuser appends the one entry the single-node fixtures
--- are allowed to add. The luatest harness consoles a config-booted
--- instance over IPROTO eval as its own `client`/`secret` superuser, and
--- such an instance creates no superuser when the config names none. The
--- documented example declares no superuser on purpose: it needs no eval,
--- and EXECUTE on the two stored procedures is all a CALLer needs.
+-- single_node_example returns the single fenced YAML block of README.md
+-- that names instance `solo`. A suite that cannot find exactly one such
+-- block has no documented configuration to test, so it fails here
+-- rather than inventing one.
+function fixture.single_node_example()
+    local found = fenced_yaml_blocks(names_a_solo_instance)
+    t.assert_equals(#found, 1,
+                    'README.md must hold exactly one fenced YAML example naming instance `solo`')
+    return found[1]
+end
+
+-- declares_three_instances tells whether a decoded config declares
+-- exactly three instances below `groups`.
+local function declares_three_instances(cfg)
+    local count = 0
+    for _, group in pairs(type(cfg) == 'table' and cfg.groups or {}) do
+        for _, replicaset in pairs(type(group) == 'table' and group.replicasets or {}) do
+            if type(replicaset) == 'table' then
+                for _ in pairs(replicaset.instances or {}) do
+                    count = count + 1
+                end
+            end
+        end
+    end
+    return count == 3
+end
+
+-- replicaset_example returns the single fenced YAML block of README.md
+-- declaring exactly three instances below `groups`. A suite that cannot
+-- find exactly one such block has no documented replicaset to test, so
+-- it fails here rather than inventing one. The example names no instance
+-- `solo`, so the two extractions never pick the same block.
+function fixture.replicaset_example()
+    local found = fenced_yaml_blocks(declares_three_instances)
+    t.assert_equals(#found, 1,
+                    'README.md must hold exactly one fenced YAML example declaring three instances')
+    return found[1]
+end
+
+-- add_harness_superuser appends the one entry the example-booted
+-- fixtures are allowed to add. The luatest harness consoles a
+-- config-booted instance over IPROTO eval as its own `client`/`secret`
+-- superuser, and such an instance creates no superuser when the config
+-- names none. The documented examples declare no superuser on purpose:
+-- they need no eval, and EXECUTE on the two stored procedures is all a
+-- CALLer needs.
 function fixture.add_harness_superuser(cfg)
     cfg.credentials = cfg.credentials or {}
     cfg.credentials.users = cfg.credentials.users or {}
