@@ -13,6 +13,7 @@ local errors = require('dlm.errors')
 local core = {}
 
 local SPACE_NAME = 'dlm_locks'
+local EXPIRY_INDEX = 'expires_at_idx'
 
 -- Tuple field numbers.
 local NAME = 1
@@ -248,7 +249,11 @@ end
 
 -- init creates the one space lock state lives in. It registers
 -- nothing: the stored procedures are the role's business. Idempotent
--- and cheap, so a config reload may run it again.
+-- and cheap, so a config reload may run it again. The expiry index is
+-- part of the schema, not of a GC configuration: dlm owns the space,
+-- so only dlm can guarantee the index a bounded collection pass names
+-- exists on every instance of the group, and it is non-unique because
+-- any number of leases may die at one instant.
 function core.init()
     assert_writable('init')
     local space = box.schema.space.create(SPACE_NAME, {
@@ -259,6 +264,11 @@ function core.init()
     space:create_index('primary', {
         if_not_exists = true,
         parts = {{field = NAME, type = 'string'}},
+    })
+    space:create_index(EXPIRY_INDEX, {
+        if_not_exists = true,
+        unique = false,
+        parts = {{field = EXPIRES_AT, type = 'number'}},
     })
 end
 
@@ -296,7 +306,7 @@ end
 local function attempt(space, name, ttl, token)
     return transact(function()
         local row = space:get({name})
-        local now = fiber.clock()
+        local now = fiber.time()
         if row == nil or row[EXPIRES_AT] <= now then
             -- Nobody holds it: absent, or present but dead. An
             -- expired row is inert, its token is not honoured, and it
@@ -351,7 +361,7 @@ function core.acquire(...)
     local space = space_or_raise()
     local token = opts.token
     local timeout = opts.timeout or 0
-    local deadline = fiber.clock() + timeout
+    local deadline = fiber.time() + timeout
     -- A caller without patience is a one-shot write and gets the
     -- one_shot_write rule: one re-run of a conflict-aborted attempt, a
     -- second identical abort reported. A caller that asked to wait
@@ -370,7 +380,7 @@ function core.acquire(...)
                 return outcome
             end
         end
-        local now = fiber.clock()
+        local now = fiber.time()
         local wake_at
         if now < deadline then
             -- A caller that asked to wait tries again at the earliest of
@@ -415,7 +425,7 @@ function core.release(...)
             return errors.new(errors.NOT_FOUND,
                               ('lock %q does not exist'):format(name))
         end
-        if row[EXPIRES_AT] <= fiber.clock() then
+        if row[EXPIRES_AT] <= fiber.time() then
             -- The expiry check comes before the token check: a dead
             -- lock is NOT_FOUND whoever the presented token claims to
             -- be, and the corpse is left for whoever re-acquires it.
@@ -429,6 +439,23 @@ function core.release(...)
         space:delete({name})
         return nil
     end)
+end
+
+-- iterate_expired is the cutter an expirationd task names in its
+-- iterate_with option: it hands back a pass over the space the task
+-- points at, in expiry order, cut at the first row whose lease was
+-- still alive when the pass began. The cut bounds the reads as well as
+-- the work: a lease beyond it is never fetched, so no verdict and no
+-- delete can reach it, and extending a lease moves it beyond the cut
+-- rather than under it.
+function core.iterate_expired(subject)
+    local name = type(subject) == 'table' and subject.space or subject
+    local space = box.space[name]
+    local cutoff = fiber.time()
+    return space.index[EXPIRY_INDEX]:pairs(nil, {iterator = 'ALL'})
+        :take_while(function(tuple)
+            return tuple[EXPIRES_AT] < cutoff
+        end)
 end
 
 return core

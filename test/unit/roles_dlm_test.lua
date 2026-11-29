@@ -1,6 +1,7 @@
 -- Unit tests for the parts of the role that need no box: the fields
--- the core requires, the log-only lifecycle methods, and the watcher
--- rule that decides which box.status delivery registers the surface.
+-- the core requires, the log-only lifecycle methods, the one global
+-- hook key the role installs, and the watcher rule that decides which
+-- box.status delivery registers the surface.
 --
 -- The rule is the whole point of these tests. A registration that
 -- fires on the wrong delivery silently rebuilds a surface an operator
@@ -40,6 +41,25 @@ function g.test_stop_does_not_touch_the_surface()
     local role = require('roles.dlm')
     role.stop()
     role.stop()
+end
+
+-- test_install_gc_hook_installs_the_one_global_key checks who owns the
+-- key a garbage collection task resolves: the role points the public
+-- entry's own name at the core cutter as one flat key of the globals,
+-- and no global `dlm` table comes with it. That requiring the library
+-- installs no name at all is pinned from the other side by
+-- test/unit/dlm_test.lua, and that apply() is what installs the key in
+-- a booted instance by the wire and GC suites.
+function g.test_install_gc_hook_installs_the_one_global_key()
+    local core = require('dlm.core')
+    local role = require('roles.dlm')
+    t.assert_type(role, 'table')
+    t.assert(rawget(_G, 'dlm.iterate_expired') == nil,
+             'requiring the role may not install the hook key itself')
+    role.install_gc_hook()
+    t.assert(rawget(_G, 'dlm.iterate_expired') == core.iterate_expired,
+             'the hook key must resolve to the core cutter')
+    t.assert(rawget(_G, 'dlm') == nil, 'the role may not install a global dlm table')
 end
 
 -- test_watcher_rule_never_registers_on_a_status_that_is_not_read_write

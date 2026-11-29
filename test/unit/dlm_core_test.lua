@@ -1,9 +1,11 @@
 --- Unit tests for the pure-Lua parts of dlm/core.lua: the argument
 --- validators, the wake-up decision of a waiting acquire, token
---- generation, the caller-token contract, and what a transaction does
---- when it aborts on a conflict. The validators raise before touching
---- storage, so they run without any box; the conflict pins run the
---- transaction bodies against a fake space and fake transaction
+--- generation, the caller-token contract, the wall clock the core
+--- stamps and compares with, the cut a collection pass takes from the
+--- expiry index, and what a transaction does when it aborts on a
+--- conflict. The validators raise before touching storage, so they
+--- run without any box; the fake-space pins run the transaction bodies,
+--- the clock pins and the cut against a fake space and fake transaction
 --- primitives, still without box.cfg. What a real engine does with them
 --- is the integration suite's business.
 local t = require('luatest')
@@ -235,6 +237,8 @@ local READ_CONFIRMED = box.txn_isolation_level.READ_CONFIRMED
 -- space carries.
 local NAME = 1
 local TOKEN = 2
+local EXPIRES_AT = 3
+local ACQUIRED_AT = 4
 
 -- txn_stub installs the fake lock space and the fake transaction
 -- primitives one test drives, and hands the fixture back: rows holds the
@@ -324,6 +328,216 @@ local function txn_stub(rows)
     return fixture
 end
 
+-- staged_acquire runs one acquire attempt whose commit refuses with a
+-- conflict abort and hands back the tuple the attempt staged: the row as
+-- the core decided it, without a real engine.
+local function staged_acquire(rows, name, ttl, token, ...)
+    local fixture = txn_stub(rows)
+    fixture.always_abort = true
+    pcall(core.acquire, name, ttl, {token = token, timeout = ...})
+    local staged = fixture.staged
+    fixture.restore()
+    return staged.row
+end
+
+-- test_acquire_stamps_wall_clock checks that an acquire writes the epoch
+-- clock into the row: acquired_at sits within the acquire, the lease spans
+-- exactly the requested ttl, and a value below 1e9 - a monotonic reading
+-- on this machine - is not a wall-clock stamp.
+function g.test_acquire_stamps_wall_clock()
+    local started = fiber.time()
+    local row = staged_acquire(nil, 'k', 60, 'T')
+    local finished = fiber.time()
+
+    t.assert(row[EXPIRES_AT] >= 1e9,
+             ('expires_at must be an epoch reading, got %s'):format(row[EXPIRES_AT]))
+    t.assert(row[ACQUIRED_AT] >= 1e9,
+             ('acquired_at must be an epoch reading, got %s'):format(row[ACQUIRED_AT]))
+    t.assert(row[ACQUIRED_AT] >= started and row[ACQUIRED_AT] <= finished,
+             ('acquired_at must sit inside the acquire, %s vs [%s, %s]')
+             :format(row[ACQUIRED_AT], started, finished))
+    t.assert(math.abs(row[EXPIRES_AT] - row[ACQUIRED_AT] - 60) < 1e-3,
+             ('the lease spans the ttl to well under a millisecond, off by %s s')
+             :format(row[EXPIRES_AT] - row[ACQUIRED_AT] - 60))
+end
+
+-- test_expiry_verdicts_read_the_clock_they_stamp checks that the row's
+-- expires_at and the core's verdict share one unit: a row stamped with an
+-- epoch deadline 300 s ahead is held (its own token releases it, a foreign
+-- token gets STALE_TOKEN) and a row stamped one second before the epoch
+-- clock is inert (release reports NOT_FOUND, a foreign acquire takes it
+-- over). Were either side still reading a monotonic source, both verdicts
+-- would come out wrong.
+function g.test_expiry_verdicts_read_the_clock_they_stamp()
+    local epoch_now = fiber.time()
+    local held = txn_stub({k = {'k', 'T', epoch_now + 300, epoch_now - 1}})
+    local ok_foreign, foreign = pcall(core.release, 'k', 'X')
+    local ok_own, released = pcall(core.release, 'k', 'T')
+    held.restore()
+    t.assert(not ok_foreign, 'a foreign token must not release a live lock')
+    t.assert(errors.is(foreign, errors.STALE_TOKEN),
+             ('a foreign token on a live lock must answer STALE_TOKEN, got %s/%s')
+             :format(tostring(foreign.type), tostring(foreign.code)))
+    t.assert(ok_own, ('an epoch-stamped live lock must release, got: %s'):format(tostring(released)))
+
+    local inert = txn_stub({k = {'k', 'T', epoch_now - 1, epoch_now - 2}})
+    local ok_inert, expired = pcall(core.release, 'k', 'T')
+    inert.restore()
+    t.assert(not ok_inert, 'an inert row must not release')
+    t.assert(errors.is(expired, errors.NOT_FOUND),
+             ('an inert row must answer NOT_FOUND, got %s/%s')
+             :format(tostring(expired.type), tostring(expired.code)))
+
+    local takeover = staged_acquire({k = {'k', 'T', epoch_now - 1, epoch_now - 2}},
+                                    'k', 30, 'W')
+    t.assert_equals(takeover[TOKEN], 'W', 'an inert row is taken over by a foreign token')
+end
+
+-- test_wall_clock_refresh_moves_the_lease_keeps_acquired_at checks that
+-- the refresh rule is untouched by the new unit: re-acquiring with the
+-- row's own token returns that token, pushes expires_at a ttl ahead of the
+-- wall clock, and keeps acquired_at exactly as it was.
+function g.test_wall_clock_refresh_moves_the_lease_keeps_acquired_at()
+    local acquired = fiber.time() - 7
+    local rows = {k = {'k', 'T', acquired + 30, acquired}}
+    local row = staged_acquire(rows, 'k', 45, 'T')
+    local now = fiber.time()
+
+    t.assert_equals(row[TOKEN], 'T', 'a refresh never mints a second token')
+    t.assert_equals(row[ACQUIRED_AT], acquired, 'a refresh keeps the original acquired_at')
+    t.assert(math.abs(row[EXPIRES_AT] - now - 45) < 1e-3,
+             ('the refreshed lease runs an ttl from the wall clock, got %s vs %s')
+             :format(row[EXPIRES_AT], now + 45))
+    t.assert_equals(rows.k[TOKEN], 'T')
+end
+
+-- test_a_collected_row_is_indistinguishable_from_absent checks that a name
+-- whose row was collected grants exactly like never-taken state: an acquire
+-- carrying the pre-collection token adopts it, so the token survives the
+-- collector.
+function g.test_a_collected_row_is_indistinguishable_from_absent()
+    local rows = {}
+    local first = staged_acquire(rows, 'k', 30, 'T')
+    t.assert_equals(first[TOKEN], 'T')
+    rows.k = nil -- what collecting the inert row leaves behind.
+
+    local row = staged_acquire(rows, 'k', 30, 'T')
+    t.assert_equals(row[TOKEN], 'T', 'the caller token is adopted over an absent row')
+end
+
+-- expiry_space_stub puts the spaces it is given under box.space and hands
+-- back a restorer. The writes go through a dynamic key, the way the
+-- transaction stub reaches the same fields, because box.space is a
+-- read-only field of box to a static reader.
+local function expiry_space_stub(spaces)
+    local primitives = {space = spaces}
+    local replaced = {}
+    for field, value in pairs(primitives) do
+        replaced[field] = rawget(box, field)
+        box[field] = value
+    end
+    return function()
+        for field in pairs(primitives) do
+            box[field] = replaced[field]
+        end
+    end
+end
+
+-- expiry_index_stub installs a fake lock space whose expiry index behaves
+-- like the real one for one pass: pairs hands tuples out in expiry order
+-- and take_while keeps the leading run its verdict accepts, stopping at the
+-- first tuple it rejects without consulting anything past it. The fixture
+-- records consulted, the number of tuples the verdict saw, and from_key and
+-- from_opts, where the pass asked the scan to begin.
+local function expiry_index_stub(rows)
+    local fixture = {consulted = 0, from_key = false, from_opts = nil}
+
+    local index = {}
+    function index.pairs(_, start_key, opts)
+        fixture.from_key = start_key
+        fixture.from_opts = opts
+        return {
+            take_while = function(_, verdict)
+                local kept = {}
+                for _, row in ipairs(rows) do
+                    fixture.consulted = fixture.consulted + 1
+                    if not verdict(row) then
+                        break
+                    end
+                    kept[#kept + 1] = row
+                end
+                local cursor = 0
+                -- The real iterator hands its own object as the state,
+                -- which is why callers write `for _, tuple in ...`.
+                return function()
+                    cursor = cursor + 1
+                    if kept[cursor] == nil then
+                        return nil
+                    end
+                    return kept, kept[cursor]
+                end
+            end
+        }
+    end
+
+    fixture.restore = expiry_space_stub({dlm_locks = {index = {expires_at_idx = index}}})
+    return fixture
+end
+
+-- test_the_cutter_hands_back_the_dead_prefix checks that a pass over the
+-- expiry index stops at the first lease that was alive when it began: the
+-- rows that died before the cut are handed out in expiry order, the first
+-- live row ends the pass and is never handed out, and nothing behind it is
+-- consulted. It also pins where the scan starts, because a cut bounds the
+-- work only when the scan begins at the earliest expiry.
+function g.test_the_cutter_hands_back_the_dead_prefix()
+    local now = fiber.time()
+    local stub = expiry_index_stub({
+        {'a', 'A', now - 3, now - 10},
+        {'b', 'B', now - 2, now - 10},
+        {'c', 'C', now - 1, now - 10},
+        {'d', 'D', now + 30, now},
+        {'e', 'E', now + 60, now},
+    })
+
+    local iterator = core.iterate_expired({space = 'dlm_locks'})
+
+    local names = {}
+    for _, row in iterator do
+        names[#names + 1] = row[NAME]
+    end
+    stub.restore()
+    t.assert_equals(names, {'a', 'b', 'c'},
+                    'the pass hands back exactly the rows that died before the cut')
+    t.assert_equals(stub.consulted, 4,
+                    'the cut ends at the first live lease and reads no further')
+    t.assert_is(stub.from_key, nil, 'the pass starts at the earliest expiry')
+    t.assert_equals(stub.from_opts.iterator, 'ALL', 'the pass walks the expiry order')
+end
+
+-- test_the_cutter_bounds_the_space_the_task_names checks that the cut
+-- applies to the space the task declares rather than to a hard-coded one:
+-- the task table and a bare space name both select it, and a space without
+-- an expiry index is an error the caller hears, not a silent empty pass.
+function g.test_the_cutter_bounds_the_space_the_task_names()
+    local now = fiber.time()
+    local stub = expiry_index_stub({{'a', 'A', now - 1, now - 5}})
+    local by_name = core.iterate_expired('dlm_locks')
+    stub.restore()
+
+    local seen = 0
+    for _, row in by_name do
+        assert(row[NAME] == 'a')
+        seen = seen + 1
+    end
+    t.assert_equals(seen, 1, 'a bare space name selects the same space as the task table')
+
+    local restore = expiry_space_stub({other_locks = {index = {}}})
+    local ok, err = pcall(core.iterate_expired, {space = 'other_locks'})
+    restore()
+    t.assert(not ok, ('a space without an expiry index must raise, got: %s'):format(tostring(err)))
+end
+
 -- test_a_conflict_aborted_attempt_re_runs_into_a_grant checks that an
 -- aborted transaction is not an answer: the attempt that lost to it
 -- decides again and the caller gets the grant it asked for. Both
@@ -355,7 +569,7 @@ end
 function g.test_a_conflict_aborted_acquire_at_no_patience_reports_in_use()
     local fixture = txn_stub()
     fixture.abort_on = {[1] = true}
-    local now = fiber.clock()
+    local now = fiber.time()
     fixture.rival = {'k', 'W', now + 30, now}
 
     local ok, err = pcall(core.acquire, 'k', 30, {token = 'T', timeout = 0})
@@ -394,9 +608,9 @@ function g.test_a_waiting_acquire_absorbs_aborts_until_patience_runs_out()
     local fixture = txn_stub()
     fixture.always_abort = true
 
-    local started = fiber.clock()
+    local started = fiber.time()
     local ok, err = pcall(core.acquire, 'k', 30, {token = 'T', timeout = 1})
-    local elapsed = fiber.clock() - started
+    local elapsed = fiber.time() - started
 
     fixture.restore()
     t.assert(not ok, 'a lost wait must raise')
@@ -415,12 +629,12 @@ end
 function g.test_a_waiting_acquire_takes_the_lock_its_aborted_attempt_missed()
     local fixture = txn_stub()
     fixture.abort_on = {[1] = true}
-    local now = fiber.clock()
+    local now = fiber.time()
     fixture.rival = {'k', 'W', now + 1, now}
 
-    local started = fiber.clock()
+    local started = fiber.time()
     local ok, res = pcall(core.acquire, 'k', 30, {token = 'T', timeout = 2})
-    local elapsed = fiber.clock() - started
+    local elapsed = fiber.time() - started
 
     fixture.restore()
     t.assert(ok, ('the waiting caller must win, got: %s'):format(tostring(res)))
@@ -435,7 +649,7 @@ end
 -- release whose transaction aborted completes on the re-run: the write is
 -- re-decided against the newer committed state and the row really goes.
 function g.test_a_conflict_aborted_release_re_runs_the_write()
-    local now = fiber.clock()
+    local now = fiber.time()
     local fixture = txn_stub({k = {'k', 'T', now + 30, now}})
     fixture.abort_on = {[1] = true}
 
@@ -452,7 +666,7 @@ end
 -- one-shot write spends no patience on an engine race: the second
 -- identical abort is the core's to hear.
 function g.test_a_second_abort_of_a_release_reaches_the_caller()
-    local now = fiber.clock()
+    local now = fiber.time()
     local fixture = txn_stub({k = {'k', 'T', now + 30, now}})
     fixture.always_abort = true
 
@@ -470,7 +684,7 @@ end
 -- core's own answer, and neither a one-shot write nor a waiting caller
 -- spends a re-run or its patience on it.
 function g.test_a_sync_queue_failure_is_not_an_abort()
-    local now = fiber.clock()
+    local now = fiber.time()
     local one_shot = txn_stub({k = {'k', 'T', now + 30, now}})
     one_shot.always_abort = true
     one_shot.abort_with = function()
@@ -490,9 +704,9 @@ function g.test_a_sync_queue_failure_is_not_an_abort()
         return box.error(SYNC_QUEUE_UNCLAIMED)
     end
 
-    local started = fiber.clock()
+    local started = fiber.time()
     ok, err = pcall(core.acquire, 'k', 30, {token = 'T', timeout = 5})
-    local elapsed = fiber.clock() - started
+    local elapsed = fiber.time() - started
 
     waiting.restore()
     t.assert(not ok, 'the acquire must raise')

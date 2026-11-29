@@ -230,14 +230,25 @@ function g.test_stored_procedures_are_exactly_two()
     t.assert_equals(names, {ACQUIRE, RELEASE})
 end
 
--- test_no_global_table_on_either_instance checks that the module
--- surface never leaks a global that a CALL could use to bypass the
--- stored procedures.
-function g.test_no_global_table_on_either_instance()
+-- test_globals_on_either_instance checks what a booted dlm role leaves in
+-- the instance's globals: no global `dlm` table a CALL could use to bypass
+-- the stored procedures, the GC hook key resolving to the cutter the
+-- library exports, and that key answering a CALL with a refusal, so
+-- installing it adds no name to the wire surface.
+function g.test_globals_on_either_instance()
     for _, srv in ipairs({g.m1, g.m2}) do
         t.assert_equals(srv:eval('return rawget(_G, "dlm") == nil'), true,
                         ('%s: no global dlm table'):format(srv.alias))
+        t.assert_equals(srv:eval([[
+            return rawget(_G, 'dlm.iterate_expired')
+                == require('dlm').iterate_expired
+        ]]), true, ('%s: the GC hook key resolves to the exported cutter'):format(srv.alias))
     end
+    local err = fixture.call_error(g.caller, 'dlm.iterate_expired', {'dlm_locks'},
+                                   'AccessDeniedError', 42)
+    t.assert(tostring(err):find('is denied', 1, true) ~= nil,
+             ('the hook key answers as a name the CALLer has no grant on: %s')
+             :format(tostring(err)))
 end
 
 -- test_a_second_registration_pass_leaves_the_rows_and_grants_alone

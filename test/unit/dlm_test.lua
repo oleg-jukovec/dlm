@@ -6,22 +6,35 @@ local t = require('luatest')
 
 local g = t.group('dlm_module')
 
+local function global_names()
+    local names = {}
+    for name in pairs(_G) do
+        names[name] = true
+    end
+    return names
+end
+
 -- test_no_global_before_require checks the clean starting point.
 function g.test_no_global_before_require()
     t.assert(rawget(_G, 'dlm') == nil, 'no global dlm may exist before requiring')
 end
 
--- test_require_creates_no_global checks that requiring the module
--- never installs a global: a global `dlm` table would expose a
--- CALL-able name once the stored procedures are gone.
-function g.test_require_creates_no_global()
-    local dlm = require('dlm')
-    t.assert_type(dlm, 'table')
-    t.assert(rawget(_G, 'dlm') == nil, 'requiring dlm must not create a global')
+-- test_require_installs_no_global_name checks that requiring the module
+-- leaves the process globals exactly as it found them: a global `dlm`
+-- table would expose a CALL-able name once the stored procedures are gone,
+-- and the hook key is the role's to install.
+function g.test_require_installs_no_global_name()
+    local before = global_names()
+    t.assert_type(require('dlm'), 'table')
+    for name in pairs(global_names()) do
+        t.assert(before[name] ~= nil,
+                 ('requiring dlm installed the global %q'):format(name))
+    end
 end
 
 -- test_surface_is_exactly_the_documented_fields checks that the table
--- holds init, acquire, release, free and _VERSION and nothing else.
+-- holds init, acquire, release, free, iterate_expired and _VERSION and
+-- nothing else.
 function g.test_surface_is_exactly_the_documented_fields()
     local dlm = require('dlm')
     local surface = {
@@ -29,6 +42,7 @@ function g.test_surface_is_exactly_the_documented_fields()
         acquire = 'function',
         release = 'function',
         free = 'function',
+        iterate_expired = 'function',
         _VERSION = 'string',
     }
     for name, want_type in pairs(surface) do
@@ -52,6 +66,7 @@ function g.test_surface_functions_are_the_core_functions()
     t.assert_equals(dlm.acquire, core.acquire)
     t.assert_equals(dlm.release, core.release)
     t.assert_equals(dlm.free, core.free)
+    t.assert_equals(dlm.iterate_expired, core.iterate_expired)
 end
 
 -- test_version_single_source checks that _VERSION mirrors

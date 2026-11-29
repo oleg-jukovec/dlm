@@ -178,6 +178,20 @@ local function fenced_yaml_blocks(accepts)
     return found
 end
 
+-- declares_expirationd_task tells whether a decoded config declares a
+-- `roles.expirationd` task in top-level roles_cfg, the marker of the
+-- garbage-collection pairing. It is indifferent to where the block's
+-- `roles:` entries sit, and requiring a `groups` key keeps a snippet of a
+-- section out of the extraction.
+local function declares_expirationd_task(cfg)
+    if type(cfg) ~= 'table' or type(cfg.groups) ~= 'table'
+        or type(cfg.roles_cfg) ~= 'table' then
+        return false
+    end
+    local task_conf = cfg.roles_cfg['roles.expirationd']
+    return type(task_conf) == 'table' and next(task_conf) ~= nil
+end
+
 -- single_node_example returns the single fenced YAML block of README.md
 -- that names instance `solo`. A suite that cannot find exactly one such
 -- block has no documented configuration to test, so it fails here
@@ -190,8 +204,12 @@ function fixture.single_node_example()
 end
 
 -- declares_three_instances tells whether a decoded config declares
--- exactly three instances below `groups`.
+-- exactly three instances below `groups` and carries no
+-- garbage-collection task, which the pairing block does.
 local function declares_three_instances(cfg)
+    if declares_expirationd_task(cfg) then
+        return false
+    end
     local count = 0
     for _, group in pairs(type(cfg) == 'table' and cfg.groups or {}) do
         for _, replicaset in pairs(type(group) == 'table' and group.replicasets or {}) do
@@ -206,14 +224,25 @@ local function declares_three_instances(cfg)
 end
 
 -- replicaset_example returns the single fenced YAML block of README.md
--- declaring exactly three instances below `groups`. A suite that cannot
--- find exactly one such block has no documented replicaset to test, so
--- it fails here rather than inventing one. The example names no instance
+-- declaring exactly three instances below `groups`, other than the one
+-- that configures the expirationd GC task. A suite that cannot find
+-- exactly one such block has no documented replicaset to test, so it
+-- fails here rather than inventing one. The example names no instance
 -- `solo`, so the two extractions never pick the same block.
 function fixture.replicaset_example()
     local found = fenced_yaml_blocks(declares_three_instances)
     t.assert_equals(#found, 1,
-                    'README.md must hold exactly one fenced YAML example declaring three instances')
+                    'README.md must hold exactly one three-instance example with no expirationd task')
+    return found[1]
+end
+
+-- gc_example returns the documented pairing: the unique fenced YAML block
+-- of README.md declaring a `roles.expirationd` task, so the suite boots
+-- exactly what README shows.
+function fixture.gc_example()
+    local found = fenced_yaml_blocks(declares_expirationd_task)
+    t.assert_equals(#found, 1,
+                    'README.md must hold exactly one fenced YAML example with a roles.expirationd task')
     return found[1]
 end
 

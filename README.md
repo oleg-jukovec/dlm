@@ -121,6 +121,95 @@ groups:
                 - uri: '127.0.0.1:3313'
 ```
 
+## Collecting expired lock rows
+
+DLM never removes an expired lock row itself: pruning the lock space
+is the operator's choice. The config below pairs `roles.dlm` with the
+expirationd role in a three-instance replicaset and declares one
+garbage collection task over `dlm_locks`; the pairing needs
+`expirationd >= 1.7.0` installed. The task decides from
+`expires_at` through expirationd's built-in lifetime strategy and
+names `dlm.iterate_expired`, a cutter the DLM role installs in every
+instance of the group, which cuts each pass at the first lease that
+was still alive when the pass began: a pass costs the dead rows, not
+the whole space.
+
+```yaml
+credentials:
+  users:
+    replicator:
+      password: secret
+      roles: [replication]
+    app_user:
+      password: secret
+      privileges:
+        - permissions: [execute]
+          functions: [dlm.acquire, dlm.release]
+
+replication:
+  failover: election
+
+database:
+  use_mvcc_engine: true
+
+roles: [roles.dlm, roles.expirationd]
+
+roles_cfg:
+  roles.expirationd:
+    collect_expired_locks:
+      space: dlm_locks
+      options:
+        args:
+          time_create_field: expires_at
+          lifetime_in_seconds: 0
+        iterate_with: dlm.iterate_expired
+        atomic_iteration: true
+        full_scan_delay: 1
+
+groups:
+  storage:
+    replicasets:
+      replicaset-001:
+        iproto:
+          advertise:
+            peer:
+              login: replicator
+        instances:
+          dlm-gc-1:
+            iproto:
+              listen:
+                - uri: '127.0.0.1:3321'
+          dlm-gc-2:
+            iproto:
+              listen:
+                - uri: '127.0.0.1:3322'
+          dlm-gc-3:
+            iproto:
+              listen:
+                - uri: '127.0.0.1:3323'
+```
+
+- The task is declared without `is_master_only`, so it starts on
+  every instance and expirationd runs it only on a writable one:
+  the elected read-write master is the only collector, and a master
+  promoted by an election collects again with no config reload. The
+  followers see the deletions through replication. Deletes are
+  synchronous like every write to `dlm_locks`: with no quorum the
+  delete fails, expirationd reports the task issue and retries, and
+  lock answers are unaffected either way.
+- `expires_at` and `acquired_at` are seconds since the Epoch. The
+  group's instances must run synchronized clocks — DLM neither
+  detects a clock step nor compensates for one: a step moves every
+  lease verdict by its size, backward extending held leases and
+  lengthening waits in flight, forward shortening them, and a step
+  larger than a lease making a held lock expired and collectable.
+- A task naming any function hook, `is_expired` or
+  `iterate_with` among them, needs `atomic_iteration: true` and the
+  MVCC engine. Without them a hook that yields between reading a
+  row and deciding its fate can delete a lock its holder has just
+  refreshed; with them the conflicting batch aborts and the lease
+  survives.
+
 ## Two ways to use it
 
 There is one lock state and two entry points to it. They serve the
@@ -162,13 +251,14 @@ the lock space itself.
 
 ### As a Lua module
 
-| Function                             | Result                          |
-| ------------------------------------ | ------------------------------- |
-| `dlm.acquire(name, ttl[, opts])`     | `{token = <string>}`            |
-| `dlm.release(name, token)`           | nothing                         |
-| `dlm.init()`                         | nothing                         |
-| `dlm.free()`                         | nothing                         |
-| `dlm._VERSION`                       | module version, a semver string |
+| Function                              | Result                                                              |
+| ------------------------------------- | ------------------------------------------------------------------- |
+| `dlm.acquire(name, ttl[, opts])`      | `{token = <string>}`                                                |
+| `dlm.release(name, token)`            | nothing                                                             |
+| `dlm.init()`                          | nothing                                                             |
+| `dlm.free()`                          | nothing                                                             |
+| `dlm.iterate_expired(task or space)`  | iterator over the rows expired before the pass began                |
+| `dlm._VERSION`                        | module version, a semver string                                     |
 
 ```lua
 local dlm = require('dlm')
@@ -189,6 +279,15 @@ they create and drop the lock space, and an application normally
 never calls them because the role does. `dlm.free()` leaves the two
 procedures registered and callable: they answer `NOT_INITIALIZED`
 until the next `dlm.init()`.
+
+`dlm.iterate_expired` is for a collector that prunes the lock space
+from outside DLM, expirationd's role above all: it hands back an
+iterator over the rows that were already expired when the pass began,
+cut at the first lease alive at that instant. Requiring `dlm` sets no
+global, so the DLM role installs this entry under its own dotted name
+as a process global in its config-apply pass, on every instance of
+the group; a collector names that single string in its task config and
+runs no DLM code of its own.
 
 ## API
 

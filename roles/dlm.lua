@@ -4,7 +4,10 @@
 --- role's business: the cluster config declares them (the execute
 --- grant on the two stored functions under
 --- credentials.users.<name>.privileges), and the config applier
---- re-issues them whenever it runs after the surface exists.
+--- re-issues them whenever it runs after the surface exists. The one
+--- global name a garbage collection task resolves is the role's as
+--- well, and unlike the two procedures apply() installs it on every
+--- instance of the group, a read-only one included.
 local log = require('log')
 
 local core = require('dlm.core')
@@ -20,6 +23,18 @@ local FUNCTIONS = {
     {name = 'dlm.release',
      body = 'function(...) return require("dlm.core").release(...) end'},
 }
+
+-- install_gc_hook installs the one global key an expirationd task
+-- resolves: expirationd looks a hook name up in the process globals,
+-- and a stored procedure cannot serve an iterator-shaped hook, since
+-- the worker takes the CALL's msgpack answer where it wants the
+-- iterator. The key carries the entry's own dotted name and stays
+-- flat, because a global `dlm` table would put in the instance a
+-- namespace the library surface refuses. apply() calls it before its
+-- read-only check: a follower runs task passes too.
+function role.install_gc_hook()
+    _G['dlm.iterate_expired'] = core.iterate_expired
+end
 
 -- The history the watcher needs. The core gives on_event no per
 -- instance state to keep this in, so it lives in module locals:
@@ -111,12 +126,14 @@ function role.watcher_rule(history, is_ro)
     return history.deferred
 end
 
--- role.apply registers on an instance that is already RW. A config
--- pass that runs while the instance is still a follower writes nothing
--- into a follower's local schema; it defers to the watcher instead. A
--- pass that fails is deferred the same way, so the job waits for a
+-- role.apply installs the GC hook name on every instance, then
+-- registers on an instance that is already RW. A config pass that runs
+-- while the instance is still a follower writes nothing into a
+-- follower's local schema; it defers to the watcher instead. A pass
+-- that fails is deferred the same way, so the job waits for a
 -- read-write delivery rather than for a retry nobody asked for.
 function role.apply(_)
+    role.install_gc_hook()
     if box.info.ro then
         deferred = true
         log.info('dlm: schema and functions come by replication, or ' ..
@@ -163,8 +180,9 @@ function role.on_event(_, key, value)
 end
 
 -- role.stop only logs: there are no fibers to cancel, and taking the
--- role out of the config deliberately leaves the space and the stored
--- functions alone -- dropping them is an explicit act.
+-- role out of the config deliberately leaves the space, the stored
+-- functions and the hook name alone -- dropping them is an explicit
+-- act.
 function role.stop()
     log.info('dlm role stopped')
 end

@@ -12,11 +12,16 @@ All commands run from the repository root.
 ## Test gates
 
 ```sh
-make deps             # tt rocks make + pinned luatest 1.4.5, luacheck 0.26.0
+make deps             # tt rocks make + pinned test rocks
 make lint             # luacheck over the whole tree
 make test             # luatest over test/unit
 make test-integration # luatest over test/integration
 ```
+
+`make deps` pins luatest 1.4.5, luacheck 0.26.0 and expirationd
+1.7.0. DLM itself does not depend on expirationd: the rock is
+installed for the GC integration suite, which boots the expirationd
+role beside `roles.dlm`.
 
 Every PR must pass all four. While there is no CI, these commands are
 the gate: the reviewer re-runs them on a real Tarantool 3.3.1
@@ -49,28 +54,44 @@ environment and records the output in the review.
   (`credentials.users.<name>.privileges`).
 - The example-booted fixtures parse the documented configurations
   instead of restating them: `test/integration/cluster_fixture.lua`
-  scans README.md for the fenced YAML block naming instance `solo` (one
-  instance) and for the fenced YAML block declaring exactly three
-  instances, appends luatest's own superuser to the decoded config (the
+  scans README.md for the fenced YAML block naming instance `solo`
+  (the single-node example), for the fenced YAML block declaring
+  exactly three instances and no `roles.expirationd` task (the plain
+  replicaset), and for the fenced YAML block carrying a
+  `roles.expirationd` task in `roles_cfg` (the garbage-collection
+  pairing); each selector must match exactly one block. The fixture
+  appends luatest's own superuser to the decoded config (the
   documented examples declare no superuser and the harness consoles
-  instances through eval), `single_node_test.lua` and
-  `replicaset_test.lua` boot their block unchanged, and the
-  `dlm_single_node_no_election` group of `wire_test.lua` boots the
-  single-node block with `replication.failover` removed as the negative
-  control. Editing either README block is a change to the tested
-  configuration. Each documented example declares its own listen URIs
-  (the single-node block `3301`, the replicaset block `3311..3313`):
+  instances through eval), and `single_node_test.lua`,
+  `replicaset_test.lua` and `expirationd_test.lua` boot their block
+  unchanged, while the `dlm_single_node_no_election` group of
+  `wire_test.lua` boots the single-node block with
+  `replication.failover` removed as the negative control. Editing any
+  of the three README blocks is a change to the tested configuration,
+  and editing the pairing's task declaration moves a block between
+  the suites' selectors, because the task is the marker that tells
+  the two three-instance blocks apart. Each documented example
+  declares its own listen URIs (the single-node block `3301`, the
+  replicaset block `3311..3313`, the pairing block `3321..3323`):
   ports are host-global and every cluster boots through one fixture,
   so a copied port range would make two examples fight over a port.
 - An example-booted suite carries no test-only tuning: no
   `election_timeout`, `synchro_quorum` or `synchro_timeout` override
-  belongs in a README block, and `single_node_test.lua` and
-  `replicaset_test.lua` wait a failover out through `fixture.wait_until`
-  on the example's defaults. In those suites an instance that has to die
-  is killed with `kill(9)`, not stopped, so a clean leadership handover
+  belongs in a README block, and `single_node_test.lua`,
+  `replicaset_test.lua` and `expirationd_test.lua` wait a failover
+  out through `fixture.wait_until` on the example's defaults. In
+  those suites an instance that has to die is killed with `kill(9)`,
+  not stopped, so a clean leadership handover
   cannot stand in for the failure being pinned. A failover pin reads
   writability off `box.info.ro`: `box.info.synchro.queue.owner` keeps
   naming the old owner while an instance is a follower.
+- The GC pairing suite (`expirationd_test.lua`) boots the README
+  pairing with both roles and measures against the task's own
+  `full_scan_delay` and the election defaults: it waits sweeps and an
+  election out rather than shortening them, never drives the
+  collector beyond reading its statistics, pins that a sweep never
+  deletes a held lease, and leaves `is_master_only` unset so a
+  promoted master collects without a config reload.
 - Integration suites build on that same module: it holds the repository
   root, the cluster lifecycle (`setsearchroot = false`, a directory
   under the repository), and the net.box probes that pin a wire answer.
