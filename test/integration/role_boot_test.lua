@@ -2,6 +2,9 @@
 -- validate() before apply(), stop() fires when the role leaves the
 -- config, and the instance must come up with the role active -- which
 -- means the real dlm.init() and function registration run during boot.
+-- A roles_cfg entry carrying a parameter is the one config the role
+-- refuses: the boot must be refused outright and must not install
+-- anything.
 --
 -- Why the boot works only against the installed rock: luatest's
 -- default setsearchroot() exposes the source tree to started
@@ -12,6 +15,7 @@
 -- entry in the rockspec's install map therefore fails the instance
 -- startup, not just a path check.
 local t = require('luatest')
+local bit = require('bit')
 local fiber = require('fiber')
 local fio = require('fio')
 local yaml = require('yaml')
@@ -50,6 +54,20 @@ local VALIDATED_LOG = 'dlm role validated'
 local APPLIED_LOG = 'dlm role applied on the RW instance'
 local STOPPED_LOG = 'dlm role stopped'
 local STOP_ERROR_LOG = 'Error stopping role'
+
+-- The role's rejection text and the applier's prefix: a refused boot
+-- prints the two as one line.
+local ROLE_REJECTION = 'roles.dlm: no configuration parameters are ' ..
+    'defined, remove the roles_cfg entry'
+local APPLIER_PREFIX = 'Wrong config for role roles.dlm: '
+
+-- The lock space name and a stored function name: they sit in a data
+-- file's bytes only once a dlm create record reached it.
+local DLM_RECORD_NEEDLES = {'dlm_locks', 'dlm.acquire'}
+
+-- The runner's own binary: a refused boot must start from the same
+-- tarantool that loaded the installed rocks under the repository.
+local tarantool_bin = arg[-1]
 
 -- Wait for a pattern to turn up in the instance log, which the core
 -- writes asynchronously: luatest's grep_log does not wait.
@@ -106,11 +124,13 @@ end
 -- RW master (declarative `database.mode: rw`): the real role writes on
 -- apply() — dlm.init() creates the space, the funcs are registered —
 -- and only an RW instance can bootstrap its data directory in the
--- first place.
-local function boot_config()
+-- first place. `entry`, when given, becomes the roles_cfg entry the
+-- instance hands the role module.
+local function boot_config(entry)
     return cbuilder:new()
         :add_instance('solo', {
             roles = {ROLE_MODULE},
+            roles_cfg = entry ~= nil and {[ROLE_MODULE] = entry} or nil,
             database = {mode = 'rw'},
         })
         :config()
@@ -119,9 +139,9 @@ end
 -- Starts a fresh single-instance cluster, returning the cluster and
 -- its directory. The caller must store the cluster on the group before
 -- start() so that a dying boot is still stopped by after_all.
-local function start_boot_cluster(name)
+local function start_boot_cluster(name, entry)
     local dir = fixture.fresh_dir(name)
-    local c = cluster:new(boot_config(), {setsearchroot = false},
+    local c = cluster:new(boot_config(entry), {setsearchroot = false},
         {dir = dir, auto_cleanup = false})
     return c, dir
 end
@@ -165,6 +185,39 @@ local function drop_role_from_config(dir)
              ('cannot rename %s to %s'):format(tmp_name, config_file))
 end
 
+-- refuse_boot_run starts one instance in a fresh directory under the
+-- repository, config written by hand and no searchroot injected: an
+-- ancestor's `.rocks` tree is the only route to the role module, the
+-- started directory has none of its own. The whole output lands in a
+-- capture file next to the config, because with no `log:` option the
+-- core logs the refusal to stderr.
+local function refuse_boot_run(name, config)
+    local dir = fixture.fresh_dir(name)
+    local file = assert(io.open(fio.pathjoin(dir, 'config.yaml'), 'w'))
+    file:write(yaml.encode(config))
+    assert(file:close())
+
+    local out_name = 'refused_output.txt'
+    local command = ("cd %q && %q --name solo --config config.yaml > %q 2>&1"
+                     ):format(dir, tarantool_bin, out_name)
+    return {exit_code = bit.rshift(os.execute(command), 8),
+            output = fixture.read_file(fio.pathjoin(dir, out_name)),
+            dir = dir}
+end
+
+-- Asserts a refused boot exited 1 and its output carries both the
+-- applier's prefix and the role's rejection. `entry` spells the
+-- roles_cfg entry under test, for the failure message.
+local function assert_refused_boot(run, entry)
+    t.assert_equals(run.exit_code, 1,
+                    ('a config whose %s entry is %s must exit 1')
+                    :format(ROLE_MODULE, entry))
+    t.assert_str_contains(run.output, APPLIER_PREFIX,
+                          'the applier must name the refused role')
+    t.assert_str_contains(run.output, ROLE_REJECTION,
+                          'the line must carry the role message')
+end
+
 g.before_all(function()
     local c, dir = start_boot_cluster('role_boot')
     g.cluster = c
@@ -173,7 +226,8 @@ g.before_all(function()
 end)
 
 g.after_all(function()
-    for _, name in ipairs({'cluster', 'reload_cluster'}) do
+    for _, name in ipairs({'cluster', 'reload_cluster', 'empty_entry_cluster',
+                           'misspelled_cluster'}) do
         local c = g[name]
         if c ~= nil then
             pcall(c.stop, c)
@@ -258,6 +312,96 @@ function g.test_library_resolves_from_the_installed_tree_only()
     t.assert(not fio.path.exists(override),
              ('the instance directory must not shadow the installed tree ' ..
               'with an override copy: %s exists'):format(override))
+end
+
+-- test_refused_boot_names_the_role_and_says_the_entry_must_go checks
+-- that a solo config whose roles_cfg entry for the role carries a
+-- parameter is refused: exit 1, the applier's prefix beside the role's
+-- message.
+function g.test_refused_boot_names_the_role_and_says_the_entry_must_go()
+    local run = refuse_boot_run('role_boot_refused',
+                                boot_config({foo = 'bar'}))
+    assert_refused_boot(run, '{foo = bar}')
+end
+
+-- test_refused_boot_installs_nothing checks that the refused pass left
+-- nothing behind: no apply line in the output, and a data file that
+-- holds no dlm create record.
+function g.test_refused_boot_installs_nothing()
+    local run = refuse_boot_run('role_boot_refused_quiet',
+                                boot_config({foo = 'bar'}))
+    assert_refused_boot(run, '{foo = bar}')
+    t.assert(fixture.count_lines(run.output, APPLIED_LOG) == 0,
+             'a refused config pass must not reach apply')
+    for _, needle in ipairs(DLM_RECORD_NEEDLES) do
+        t.assert(not fixture.data_holds(run.dir, needle),
+                 ('the data files must hold no dlm record named %s')
+                 :format(needle))
+    end
+end
+
+-- test_scalar_entry_refuses_the_boot_too checks that the applier
+-- transports scalar entries like a table one: a numeric and a boolean
+-- entry both fail the boot with the same line.
+function g.test_scalar_entry_refuses_the_boot_too()
+    for _, entry in ipairs({0, false}) do
+        local run = refuse_boot_run(
+            ('role_boot_refused_scalar_%s'):format(type(entry)),
+            boot_config(entry))
+        assert_refused_boot(run, tostring(entry))
+    end
+end
+
+-- test_empty_entry_boots_and_validates_once checks that an entry
+-- declaring no parameters is accepted on a real boot: it survives in
+-- the live config, the wire surface answers, and one config pass means
+-- exactly one validated line, before the apply line.
+function g.test_empty_entry_boots_and_validates_once()
+    local c, _ = start_boot_cluster('role_boot_empty_entry', {})
+    g.empty_entry_cluster = c
+    c:start()
+
+    t.assert_equals(c.solo:eval('return require("config"):get("roles_cfg")'),
+                    {[ROLE_MODULE] = {}},
+                    'the empty entry must be the live config for the role')
+    local has_acquire, has_release = c.solo:eval([[
+        return box.func['dlm.acquire'] ~= nil,
+               box.func['dlm.release'] ~= nil
+    ]])
+    t.assert(has_acquire, 'dlm.acquire must be registered during boot')
+    t.assert(has_release, 'dlm.release must be registered during boot')
+
+    t.assert_equals(fixture.count_log_lines(c.solo, VALIDATED_LOG), 1,
+                    'one config pass must validate exactly once')
+    local lines = first_log_lines_within(c.solo, {VALIDATED_LOG, APPLIED_LOG}, 5)
+    t.assert(lines ~= nil and lines[VALIDATED_LOG] < lines[APPLIED_LOG],
+             'the validated line must precede the applied line')
+end
+
+-- test_misspelled_entry_boots checks that an entry addressed to no
+-- listed role is the core's business, not the role's: the boot stays
+-- green with exactly one validated line.
+function g.test_misspelled_entry_boots()
+    local dir = fixture.fresh_dir('role_boot_misspelled')
+    local config = boot_config()
+    local entry = instance_entry(config, 'solo')
+    entry.roles_cfg = {dlm = {foo = 'bar'}}
+    local c = cluster:new(config, {setsearchroot = false},
+                          {dir = dir, auto_cleanup = false})
+    g.misspelled_cluster = c
+    c:start()
+
+    t.assert_equals(fixture.count_log_lines(c.solo, VALIDATED_LOG), 1,
+                    'the unaddressed role must still validate exactly once')
+    t.assert_equals(c.solo:eval('return box.func["dlm.acquire"] ~= nil'), true,
+                    'an unclaimed roles_cfg entry must not disturb the boot')
+end
+
+-- test_readme_states_the_role_takes_no_parameters checks the note that
+-- tells an operator why a roles_cfg entry with parameters for the role
+-- breaks the boot.
+function g.test_readme_states_the_role_takes_no_parameters()
+    fixture.assert_installation_note()
 end
 
 -- test_core_stops_the_role_when_it_leaves_the_config checks that

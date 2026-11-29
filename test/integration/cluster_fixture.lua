@@ -4,6 +4,7 @@
 --- own topology with these; what stays here is what must stay the same
 --- everywhere, starting with the documented configurations themselves.
 local t = require('luatest')
+local bit = require('bit')
 local fiber = require('fiber')
 local fio = require('fio')
 local net_box = require('net.box')
@@ -110,19 +111,61 @@ function fixture.timed_call(cn, name, args)
     return {ok = ok, res = res, elapsed = finished - started, finished = finished}
 end
 
--- count_log_lines counts the lines of an instance log holding a fixed
--- substring. A line must be counted, not just found: a line one phase
--- wrote must not be mistaken for one a later phase wrote.
-function fixture.count_log_lines(srv, needle)
+-- read_file returns the whole content of a file.
+function fixture.read_file(path)
+    local file = assert(io.open(path, 'r'))
+    local content = file:read('a')
+    assert(file:close())
+    return content
+end
+
+-- count_lines counts the lines of a text holding a fixed substring.
+function fixture.count_lines(text, needle)
     local count = 0
-    local file = assert(io.open(srv.log_file, 'r'))
-    for line in file:lines() do
+    for _, line in ipairs(text:split('\n')) do
         if line:find(needle, 1, true) then
             count = count + 1
         end
     end
-    assert(file:close())
     return count
+end
+
+-- data_holds tells whether any xlog or snapshot below dir holds the
+-- fixed string: a WAL record or a snapshot row naming a dlm space or
+-- function leaves the needle in the binary bytes. It answers for the
+-- data files it read, so a scan that read none is not a clean answer.
+function fixture.data_holds(dir, needle)
+    local scan_name = 'data_scan.txt'
+    local cmd = ("cd %q && find . \\( -name '*.xlog' -o -name '*.snap' \\) " ..
+                 '-exec grep -cH -- %q {} + > %q'):format(dir, needle, scan_name)
+    -- grep prints one path:count line per file it read, exits 1 when
+    -- nothing matches and find exits with its code, so the scan may
+    -- only break on a missing tool. A count above zero is the only
+    -- positive answer.
+    local status = os.execute(cmd)
+    t.assert(bit.band(status, 0xff) == 0 and bit.rshift(status, 8) <= 1,
+             ('the data scan may only break on a missing tool, got exit %d')
+                 :format(bit.rshift(status, 8)))
+    local out = fixture.read_file(fio.pathjoin(dir, scan_name))
+    os.remove(fio.pathjoin(dir, scan_name))
+    local holds, scanned = false, 0
+    for _, line in ipairs(out:split('\n')) do
+        if line ~= '' then
+            scanned = scanned + 1
+            holds = holds or line:match(':[1-9]$') ~= nil
+        end
+    end
+    t.assert(scanned > 0,
+             ('the scan of %s must read at least one xlog or snapshot')
+                 :format(dir))
+    return holds
+end
+
+-- count_log_lines counts the lines of an instance log holding a fixed
+-- substring. A line must be counted, not just found: a line one phase
+-- wrote must not be mistaken for one a later phase wrote.
+function fixture.count_log_lines(srv, needle)
+    return fixture.count_lines(fixture.read_file(srv.log_file), needle)
 end
 
 -- registration_passes counts the role's registration lines in an
@@ -151,13 +194,20 @@ local function names_a_solo_instance(cfg)
     return false
 end
 
+-- README names the rule that the role takes no configuration
+-- parameters next to the point where it is enabled.
+function fixture.assert_installation_note()
+    t.assert_str_contains(fixture.read_file(fio.pathjoin(repo_root, 'README.md')),
+                          'no configuration parameters',
+                          'README must state that the role takes no config')
+end
+
 -- fenced_yaml_blocks decodes every fenced YAML block of README.md and
 -- returns the ones `accepts` accepts, in document order. One scanner for
 -- all the documented examples, so a fix to it lands at once.
 local function fenced_yaml_blocks(accepts)
-    local file = assert(io.open(fio.pathjoin(repo_root, 'README.md'), 'r'))
-    local lines = file:read('*a'):split('\n')
-    assert(file:close())
+    local lines = fixture.read_file(fio.pathjoin(repo_root, 'README.md'))
+        :split('\n')
 
     local found, block = {}, nil
     for _, line in ipairs(lines) do

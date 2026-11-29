@@ -48,10 +48,18 @@ local last_ro
 local registered
 local deferred
 
--- role.validate accepts any roles_cfg.dlm (nil when the config has no
--- roles_cfg at all) and never raises: the core calls validate() before
--- every apply pass.
-function role.validate(_)
+-- role.validate accepts the roles_cfg entry the core hands it only if
+-- it carries no parameter: nil or an empty table, anything else raises
+-- the fixed message below.
+function role.validate(config)
+    -- The core delivers an empty table for an entry that declares no
+    -- parameters, so nil alone is not the accepted value.
+    if config ~= nil and (type(config) ~= 'table' or next(config) ~= nil) then
+        -- Level 0: the applier embeds the message verbatim, and level 1
+        -- would put this file's position in the operator's line.
+        error('roles.dlm: no configuration parameters are defined, ' ..
+              'remove the roles_cfg entry', 0)
+    end
     log.info('dlm role validated')
 end
 

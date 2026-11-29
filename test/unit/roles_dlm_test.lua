@@ -1,7 +1,8 @@
 -- Unit tests for the parts of the role that need no box: the fields
--- the core requires, the log-only lifecycle methods, the one global
--- hook key the role installs, and the watcher rule that decides which
--- box.status delivery registers the surface.
+-- the core requires, the config verdict validate() makes, the log-only
+-- lifecycle methods, the one global hook key the role installs, and the
+-- watcher rule that decides which box.status delivery registers the
+-- surface.
 --
 -- The rule is the whole point of these tests. A registration that
 -- fires on the wrong delivery silently rebuilds a surface an operator
@@ -12,8 +13,13 @@
 -- would raise on box.info instead of staying quiet.
 
 local t = require('luatest')
+local yaml = require('yaml')
 
 local g = t.group('dlm_role_unit')
+
+-- The message roles/dlm.lua raises for a rejected entry, verbatim.
+local REJECT_MSG = 'roles.dlm: no configuration parameters are defined, ' ..
+    'remove the roles_cfg entry'
 
 -- test_role_defines_the_contract_the_core_expects checks that the role
 -- exposes every method the core calls during a config pass, so loading
@@ -25,13 +31,36 @@ function g.test_role_defines_the_contract_the_core_expects()
     end
 end
 
--- test_validate_accepts_any_configuration checks that the role has no
--- options to check, so no roles_cfg value is rejected.
-function g.test_validate_accepts_any_configuration()
+-- test_validate_accepts_no_entry_and_an_empty_one checks the two
+-- accepted shapes: no entry addresses the role, or the entry declares
+-- no parameters.
+function g.test_validate_accepts_no_entry_and_an_empty_one()
     local role = require('roles.dlm')
     role.validate(nil)
-    role.validate('anything')
-    role.validate({dlm = {}})
+    role.validate({})
+end
+
+-- test_validate_rejects_any_entry_with_a_parameter checks that every
+-- shape carrying something raises the fixed message. Exact equality
+-- pins the plain level-0 raise: a level-1 raise prepends a file
+-- position, a box.error is a table.
+function g.test_validate_rejects_any_entry_with_a_parameter()
+    local role = require('roles.dlm')
+    local rejected = {
+        {foo = 'bar'},
+        {foo = {bar = 1}},
+        {[1] = 2},
+        {'a'},
+        {[1] = {}},
+        1, 0, '', 'dlm', true, false,
+    }
+    for _, config in ipairs(rejected) do
+        local ok, err = pcall(role.validate, config)
+        t.assert(not ok, ('validate(%s) must reject'):format(yaml.encode(config)))
+        t.assert_equals(err, REJECT_MSG,
+                        'the rejection must be the fixed message, raised at ' ..
+                        'level 0 and not as a box.error')
+    end
 end
 
 -- test_stop_does_not_touch_the_surface checks that stopping the role

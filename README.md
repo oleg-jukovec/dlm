@@ -25,6 +25,10 @@ Enable the role in the Tarantool 3 instance config:
 roles: [roles.dlm]
 ```
 
+The dlm role takes no configuration parameters: an entry for it in
+`roles_cfg` may stay empty, and an entry carrying any parameter makes
+the instance fail to start with an error naming the role.
+
 ## Single-node cluster
 
 The smallest deployment that runs DLM is a single instance with an
