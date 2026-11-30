@@ -411,6 +411,42 @@ Whatever the core itself decides - a missing grant, a write on a
 follower, a synchronous-transaction failure - reaches the caller as a
 core error, with the core's own `type` and `code`.
 
+### Metrics
+
+DLM accounts what the lock service does into the Tarantool
+[`metrics`](https://github.com/tarantool/metrics) module's registry: it
+registers six collectors there, and the module's own plugins export
+them beside Tarantool's stats — exposition is the module's job, and
+DLM ships no exporter and no metrics API of its own.
+
+| Metric | Kind | What it counts | Supported since Tarantool |
+| ------ | ---- | -------------- | ------------------------- |
+| `dlm_locks_stored` | gauge | rows `dlm_locks` holds on this instance, expired rows still stored included, read when the metric is collected | 3.3.1 |
+| `dlm_locks_granted_total` | counter | locks `dlm.acquire` took over an absent or expired row | 3.3.1 |
+| `dlm_locks_refreshed_total` | counter | leases `dlm.acquire` extended with the token already holding them | 3.3.1 |
+| `dlm_locks_released_total` | counter | live rows `dlm.release` deleted | 3.3.1 |
+| `dlm_locks_expired_total` | counter | expired rows `dlm.iterate_expired` handed to the GC task | 3.3.1 |
+| `dlm_errors_total` | counter | errors DLM raised, labeled by `type` with the error kinds of the table above | 3.6.1 |
+
+The five unlabeled entries need only the metrics module Tarantool
+bundles, so they are live at DLM's 3.3.1 floor; DLM never installs
+the module and adds no dependency for it, and without it DLM runs
+unchanged and publishes no dlm metrics. `dlm_errors_total` needs
+collector labels, which the module gained in its 1.4.0 and
+Tarantool has bundled since 3.6.1: the labeled counter is live by
+default from Tarantool 3.6.1 and a newer module rock enables it on
+older releases; an instance whose module cannot declare labels
+publishes the other five metrics and accounts no errors.
+`metrics.clear()` drops the dlm entries until the next lock
+operation or config pass registers them again.
+
+Every series is per instance, never a cluster total: a counter bumps
+on the instance that ran the operation and restarts after a restart
+or an RW failover, so read it as a rate. DLM publishes no wait or
+queue statistics, no per-lock-name labels and no latency histograms:
+v0.1 keeps no wait state and Tarantool's own request statistics
+cover latency.
+
 ## Development
 
 Build, test and contribution instructions live in CONTRIBUTING.md.

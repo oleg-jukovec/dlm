@@ -19,9 +19,14 @@ make test-integration # luatest over test/integration
 ```
 
 `make deps` pins luatest 1.4.5, luacheck 0.26.0 and expirationd
-1.7.0. DLM itself does not depend on expirationd: the rock is
+1.7.0. DLM depends on neither expirationd nor metrics: expirationd is
 installed for the GC integration suite, which boots the expirationd
-role beside `roles.dlm`.
+role beside `roles.dlm`. No metrics rock is installed at all: the
+Tarantool 3 binary carries the module itself and its version follows
+the build, and the metrics suites adapt to the module the instance
+actually loads - where it cannot declare collector labels, dlm
+publishes five of the six catalog entries and the suites pin that
+direction instead of the labeled one.
 
 Every PR must pass all four. While there is no CI, these commands are
 the gate: the reviewer re-runs them on a real Tarantool 3.3.1
@@ -92,6 +97,21 @@ environment and records the output in the review.
   collector beyond reading its statistics, pins that a sweep never
   deletes a held lease, and leaves `is_master_only` unset so a
   promoted master collects without a config reload.
+- The metrics suites (`test/unit/dlm_metrics_test.lua`,
+  `test/integration/metrics_test.lua`) pin each module state in its
+  own group: the unit suite fakes the module through the loader — a
+  refused lookup, a version below the 1.4.0 label floor, an
+  unreadable or refusing version, a working labeled module — because
+  a loaded module stays loaded for the process; the group that uses
+  the build's real module skips where the binary ships none. Label
+  support is read from the module's own `_VERSION`, never from the
+  Tarantool release, so the faked groups pin their entry sets on
+  every build.
+- The catalog's names, kinds, help strings and declared label set are
+  the published contract the metrics suites pin; README's Metrics
+  table is its operator-facing form and the `dlm_metrics_readme`
+  group asserts README still names every entry and states the
+  caveats. Changing the catalog means changing README in the same PR.
 - Integration suites build on that same module: it holds the repository
   root, the cluster lifecycle (`setsearchroot = false`, a directory
   under the repository), and the net.box probes that pin a wire answer.
@@ -111,7 +131,7 @@ environment and records the output in the review.
 dlm-scm-1.rockspec    the dlm library and the roles.dlm role, one rock
 Makefile              the four test gates above
 .luacheckrc           std=tarantool, 120 columns
-dlm/                  library (init, core, errors, version)
+dlm/                  library (init, core, errors, metrics, version)
 roles/                application role (roles/dlm.lua)
 test/unit/            pure-Lua luatest, no box
 test/integration/     luatest.cluster boot tests against the installed rock

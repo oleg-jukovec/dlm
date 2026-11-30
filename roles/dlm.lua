@@ -6,11 +6,13 @@
 --- credentials.users.<name>.privileges), and the config applier
 --- re-issues them whenever it runs after the surface exists. The one
 --- global name a garbage collection task resolves is the role's as
---- well, and unlike the two procedures apply() installs it on every
---- instance of the group, a read-only one included.
+--- well, and unlike the two procedures apply() installs it and dlm's
+--- metrics catalog on every instance of the group, a read-only one
+--- included.
 local log = require('log')
 
 local core = require('dlm.core')
+local metrics = require('dlm.metrics')
 
 local role = {}
 
@@ -134,14 +136,15 @@ function role.watcher_rule(history, is_ro)
     return history.deferred
 end
 
--- role.apply installs the GC hook name on every instance, then
--- registers on an instance that is already RW. A config pass that runs
--- while the instance is still a follower writes nothing into a
--- follower's local schema; it defers to the watcher instead. A pass
--- that fails is deferred the same way, so the job waits for a
+-- role.apply installs the GC hook name and the metrics catalog on every
+-- instance, then registers on an instance that is already RW. A config
+-- pass that runs while the instance is still a follower writes nothing
+-- into a follower's local schema; it defers to the watcher instead. A
+-- pass that fails is deferred the same way, so the job waits for a
 -- read-write delivery rather than for a retry nobody asked for.
 function role.apply(_)
     role.install_gc_hook()
+    metrics.register()
     if box.info.ro then
         deferred = true
         log.info('dlm: schema and functions come by replication, or ' ..

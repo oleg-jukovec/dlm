@@ -66,6 +66,49 @@ function fixture.wait_until(fn, what, timeout)
     end
 end
 
+-- ro_answer hands back box.info.ro as a text verdict, so a pin states
+-- the exact signal it expects ('true', 'false') rather than a bare value
+-- a log line or a missing flag could also satisfy.
+function fixture.ro_answer(srv)
+    return tostring(srv:eval('return box.info.ro'))
+end
+
+-- find_rw waits for exactly one writable, elected instance among the
+-- servers handed in and returns it.
+function fixture.find_rw(servers, timeout)
+    local rw
+    fixture.wait_until(function()
+        rw = nil
+        local writable = 0
+        for _, srv in ipairs(servers) do
+            if fixture.ro_answer(srv) == 'false' then
+                rw = srv
+                writable = writable + 1
+            end
+        end
+        return writable == 1
+    end, 'exactly one of the instances to be elected RW', timeout)
+    return rw
+end
+
+-- followers_of lists the servers that are not the one handed in: after
+-- an election that is the follower set, and after a kill the survivors.
+function fixture.followers_of(servers, except)
+    local others = {}
+    for _, srv in ipairs(servers) do
+        if srv ~= except then
+            others[#others + 1] = srv
+        end
+    end
+    return others
+end
+
+-- row_present answers whether one instance's own copy of the lock space
+-- holds a name.
+function fixture.row_present(srv, name)
+    return srv:eval('return box.space.dlm_locks:get(...) ~= nil', {name})
+end
+
 -- fetch_schema stays off: a granted user still cannot read _space or
 -- _vspace, and net.box resolves space names inside the request, so a
 -- denied select is the server's denial, not a client-side cache miss.

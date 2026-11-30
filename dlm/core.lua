@@ -9,6 +9,7 @@ local fiber = require('fiber')
 local uuid = require('uuid')
 
 local errors = require('dlm.errors')
+local metrics = require('dlm.metrics')
 
 local core = {}
 
@@ -302,7 +303,9 @@ local function in_use(name, waited)
 end
 
 -- attempt runs the grant/refresh/conflict decision in one transaction;
--- an attempt that loses hands back the expiry of the row it lost to.
+-- an attempt that loses hands back the expiry of the row it lost to. A
+-- win hands back the token and `taken`: whether the row was absent or
+-- inert (a grant) or held by the caller's own token (a refresh).
 local function attempt(space, name, ttl, token)
     return transact(function()
         local row = space:get({name})
@@ -313,13 +316,13 @@ local function attempt(space, name, ttl, token)
             -- is replaced whole.
             local effective = core.effective_token(token)
             space:put({name, effective, now + ttl, now})
-            return {token = effective}
+            return {token = effective, taken = true}
         end
         if row[TOKEN] == token then
             -- Refresh: the lease extends, acquired_at and the token
             -- stay.
             space:put({name, row[TOKEN], now + ttl, row[ACQUIRED_AT]})
-            return {token = row[TOKEN]}
+            return {token = row[TOKEN], taken = false}
         end
         -- A presented nil never matches the stored token, so it
         -- conflicts like any foreign token.
@@ -377,7 +380,15 @@ function core.acquire(...)
         else
             aborted_run = 0
             if outcome.held_until == nil then
-                return outcome
+                -- One outcome per operation: a waiting acquire bumps
+                -- once, at the win, and an internal re-run bumps
+                -- nothing extra.
+                if outcome.taken then
+                    metrics.granted()
+                else
+                    metrics.refreshed()
+                end
+                return {token = outcome.token}
             end
         end
         local now = fiber.time()
@@ -414,12 +425,13 @@ function core.acquire(...)
 end
 
 -- release deletes the row on an exact token match and returns nil;
--- every other outcome raises.
+-- every other outcome raises, so a normal return is the one signal
+-- that a live row was deleted here.
 function core.release(...)
     core.validate_release(...)
     local name, token = ...
     local space = space_or_raise()
-    return one_shot_write(function()
+    local outcome = one_shot_write(function()
         local row = space:get({name})
         if row == nil then
             return errors.new(errors.NOT_FOUND,
@@ -439,6 +451,8 @@ function core.release(...)
         space:delete({name})
         return nil
     end)
+    metrics.released()
+    return outcome
 end
 
 -- iterate_expired is the cutter an expirationd task names in its
@@ -448,14 +462,26 @@ end
 -- the work: a lease beyond it is never fetched, so no verdict and no
 -- delete can reach it, and extending a lease moves it beyond the cut
 -- rather than under it.
+--
+-- The wrapper counts each row once at its hand-over. A chained
+-- iterator is a triple, not a function, so the wrapper must pass the
+-- state and control a consumer hands back through to the generator
+-- behind it, or the pass dies in the consumer's hands.
 function core.iterate_expired(subject)
     local name = type(subject) == 'table' and subject.space or subject
     local space = box.space[name]
     local cutoff = fiber.time()
-    return space.index[EXPIRY_INDEX]:pairs(nil, {iterator = 'ALL'})
+    local pass, state, control = space.index[EXPIRY_INDEX]:pairs(nil, {iterator = 'ALL'})
         :take_while(function(tuple)
             return tuple[EXPIRES_AT] < cutoff
         end)
+    return function(...)
+        local next_state, tuple = pass(...)
+        if tuple ~= nil then
+            metrics.expired(1)
+        end
+        return next_state, tuple
+    end, state, control
 end
 
 return core

@@ -46,13 +46,6 @@ local function instance_names(example)
     return names
 end
 
--- ro_answer hands back box.info.ro as a text verdict, so a pin states
--- the exact signal it expects ('true', 'false') rather than a bare value
--- a log line or a missing flag could also satisfy.
-local function ro_answer(srv)
-    return tostring(srv:eval('return box.info.ro'))
-end
-
 -- leader_name answers which instance claims the RAFT leadership, nil if
 -- none does.
 local function leader_name(srv)
@@ -61,45 +54,13 @@ local function leader_name(srv)
     end
 end
 
--- find_rw waits for exactly one writable, elected instance among the
--- servers handed in and returns it.
-local function find_rw(servers, timeout)
-    local rw
-    fixture.wait_until(function()
-        rw = nil
-        local writable = 0
-        for _, srv in ipairs(servers) do
-            if ro_answer(srv) == 'false' then
-                rw = srv
-                writable = writable + 1
-            end
-        end
-        return writable == 1
-    end, 'exactly one of the instances to be elected RW', timeout)
-    return rw
-end
-
-local function row_present(srv, name)
-    return srv:eval('return box.space.dlm_locks:get(...) ~= nil', {name})
-end
-
-local function followers_of(servers, rw)
-    local followers = {}
-    for _, srv in ipairs(servers) do
-        if srv ~= rw then
-            followers[#followers + 1] = srv
-        end
-    end
-    return followers
-end
-
 g.before_all(function()
     g.example = fixture.replicaset_example()
     local cfg = fixture.add_harness_superuser(table.deepcopy(g.example))
     g.cluster = fixture.start_cluster('replicaset', cfg)
     g.servers = {g.cluster['dlm-1'], g.cluster['dlm-2'], g.cluster['dlm-3']}
-    g.rw = find_rw(g.servers)
-    g.followers = followers_of(g.servers, g.rw)
+    g.rw = fixture.find_rw(g.servers)
+    g.followers = fixture.followers_of(g.servers, g.rw)
     g.caller = fixture.connect(g.rw, CALLER, CALLER_PASSWORD)
 end)
 
@@ -127,7 +88,7 @@ function g.test_the_example_boots_one_elected_master()
         if leader ~= nil then
             leaders[#leaders + 1] = leader
         end
-        t.assert_equals(ro_answer(srv), srv == g.rw and 'false' or 'true',
+        t.assert_equals(fixture.ro_answer(srv), srv == g.rw and 'false' or 'true',
                         ('%s: only the elected master is writable'):format(srv.alias))
         t.assert_equals(srv:eval('return box.info.election.state'),
                         srv == g.rw and 'leader' or 'follower',
@@ -174,7 +135,7 @@ function g.test_lock_state_is_replicated_and_locked_to_one_writer()
 
     for _, srv in ipairs(g.followers) do
         fixture.wait_until(function()
-            return row_present(srv, 'rs-replicated')
+            return fixture.row_present(srv, 'rs-replicated')
         end, ('the held row to reach %s'):format(srv.alias))
     end
 
@@ -182,7 +143,7 @@ function g.test_lock_state_is_replicated_and_locked_to_one_writer()
              'release returns NULL on the master')
     for _, srv in ipairs(g.followers) do
         fixture.wait_until(function()
-            return not row_present(srv, 'rs-replicated')
+            return not fixture.row_present(srv, 'rs-replicated')
         end, ('the released row to disappear from %s'):format(srv.alias))
     end
 end
@@ -195,8 +156,8 @@ end
 function g.test_a_follower_answers_reads_and_refuses_writes()
     local follower = g.followers[1]
     fixture.wait_until(function()
-        return row_present(follower, 'rs-held') == false
-            and not row_present(follower, 'rs-absent')
+        return fixture.row_present(follower, 'rs-held') == false
+            and not fixture.row_present(follower, 'rs-absent')
     end, "the followers' copies to be clear of the probe names")
     g.caller:call(ACQUIRE, {'rs-held', TTL, {token = 'H'}})
 
@@ -252,15 +213,15 @@ end)
 -- fences the carried lock there. After a second kill no majority is
 -- left: the last instance is read-only, and only read-path answers work.
 function gf.test_losing_one_of_three_moves_the_writer()
-    local rw = find_rw(gf.servers)
-    local standby = followers_of(gf.servers, rw)
+    local rw = fixture.find_rw(gf.servers)
+    local standby = fixture.followers_of(gf.servers, rw)
 
     local cn = fixture.connect(rw, CALLER, CALLER_PASSWORD)
     cn:call(ACQUIRE, {'rs-carry', 3600, {token = 'PT'}})
     pcall(cn.close, cn)
 
     fixture.wait_until(function()
-        return row_present(standby[1], 'rs-carry') and row_present(standby[2], 'rs-carry')
+        return fixture.row_present(standby[1], 'rs-carry') and fixture.row_present(standby[2], 'rs-carry')
     end, 'the carried row to reach both standbys')
 
     local passes_at_boot = {}
@@ -270,10 +231,10 @@ function gf.test_losing_one_of_three_moves_the_writer()
 
     rw.process:kill(9)
 
-    local survivors = followers_of(gf.servers, rw)
-    local promoted = find_rw(survivors, PROMOTION_TIMEOUT)
-    local last = followers_of(survivors, promoted)[1]
-    t.assert_equals(ro_answer(last), 'true',
+    local survivors = fixture.followers_of(gf.servers, rw)
+    local promoted = fixture.find_rw(survivors, PROMOTION_TIMEOUT)
+    local last = fixture.followers_of(survivors, promoted)[1]
+    t.assert_equals(fixture.ro_answer(last), 'true',
                     ('%s: the non-elected survivor stays read-only'):format(last.alias))
     t.assert_equals(promoted:eval('return box.info.election.state'), 'leader',
                     ('%s: the promoted survivor is the elected leader'):format(promoted.alias))
@@ -303,7 +264,7 @@ function gf.test_losing_one_of_three_moves_the_writer()
 
     promoted.process:kill(9)
     fixture.wait_until(function()
-        return ro_answer(last) == 'true'
+        return fixture.ro_answer(last) == 'true'
             and last:eval('return box.info.election.state') == 'follower'
     end, 'the last instance to lose its leadership', PROMOTION_TIMEOUT)
 

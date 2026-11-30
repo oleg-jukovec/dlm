@@ -90,38 +90,6 @@ local function read_example(example)
     return name, scan_delay
 end
 
-local function ro_answer(srv)
-    return tostring(srv:eval('return box.info.ro'))
-end
-
--- find_rw waits for exactly one writable instance among the servers
--- handed in and returns it.
-local function find_rw(servers, timeout)
-    local rw
-    fixture.wait_until(function()
-        rw = nil
-        local writable = 0
-        for _, srv in ipairs(servers) do
-            if ro_answer(srv) == 'false' then
-                rw = srv
-                writable = writable + 1
-            end
-        end
-        return writable == 1
-    end, 'exactly one of the instances to be elected RW', timeout)
-    return rw
-end
-
-local function survivors_of(servers, dead)
-    local survivors = {}
-    for _, srv in ipairs(servers) do
-        if srv ~= dead then
-            survivors[#survivors + 1] = srv
-        end
-    end
-    return survivors
-end
-
 -- row_of hands back the holder token and the lease left on a lock name
 -- as one instance's own copy shows it.
 local function row_of(srv, name)
@@ -264,7 +232,7 @@ g.before_all(function()
     local cfg = fixture.add_harness_superuser(table.deepcopy(g.example))
     g.cluster = fixture.start_cluster('expirationd', cfg)
     g.servers = {g.cluster['dlm-gc-1'], g.cluster['dlm-gc-2'], g.cluster['dlm-gc-3']}
-    g.rw = find_rw(g.servers)
+    g.rw = fixture.find_rw(g.servers)
     g.caller = fixture.connect(g.rw, CALLER, CALLER_PASSWORD)
 end)
 
@@ -521,13 +489,13 @@ end
 function g.test_a_promoted_master_collects_without_a_reload()
     local carried = g.caller:call(ACQUIRE, {'gc-carried', CARRIED_TTL, {token = 'PT'}})
     t.assert_equals(carried.token, 'PT')
-    local standbys = survivors_of(g.servers, g.rw)
+    local standbys = fixture.followers_of(g.servers, g.rw)
     for _, srv in ipairs(standbys) do
         wait_row_present(srv, 'gc-carried')
     end
 
     g.rw.process:kill(9)
-    local promoted = find_rw(standbys, PROMOTION_TIMEOUT)
+    local promoted = fixture.find_rw(standbys, PROMOTION_TIMEOUT)
     t.assert_equals(promoted:eval('return box.info.election.state'), 'leader',
                     ('%s: the promoted survivor is the elected leader'):format(promoted.alias))
 
@@ -629,7 +597,7 @@ gs.before_all(function()
     end
     gs.cluster = fixture.start_cluster('expirationd_scratch', cfg)
     gs.srv = gs.cluster[first]
-    gs.rw = find_rw({gs.srv})
+    gs.rw = fixture.find_rw({gs.srv})
     gs.caller = fixture.connect(gs.rw, CALLER, CALLER_PASSWORD)
 end)
 

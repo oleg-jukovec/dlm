@@ -16,6 +16,8 @@
 --- both `type` and `code` across IPROTO, so the same kind tables
 --- serve the in-process surface and the wire procedures. Messages are
 --- for humans and may change.
+local metrics = require('dlm.metrics')
+
 local errors = {}
 
 -- One ordinal per kind, counted up from one. They are tags inside the
@@ -37,8 +39,10 @@ errors.NOT_INITIALIZED = {type = 'NOT_INITIALIZED', code = NOT_INITIALIZED_CODE}
 errors.READ_ONLY = {type = 'READ_ONLY', code = READ_ONLY_CODE}
 
 -- errors.new raises: the service reports every wrong outcome as an
--- error, never as a second return value.
+-- error, never as a second return value. It is the single funnel of
+-- the six kinds, which is where a raised kind is accounted.
 function errors.new(kind, message)
+    metrics.error(kind)
     error(box.error.new({
         type = kind.type,
         code = kind.code,
