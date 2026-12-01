@@ -1,9 +1,12 @@
 --- The dlm service logic: schema management, acquire and release.
 --
--- Every mutation runs in one transaction with read-confirmed isolation
--- and the sync flag, so lock state survives an RW failover. A single RW
--- instance of the storage group serializes writes per lock name, and
--- token fencing is an exact-string comparison against the row.
+-- Every mutation runs in one transaction whose two options carry
+-- separate guarantees: the sync flag is what lets lock state survive an
+-- RW failover, read-confirmed is what makes each decision read state
+-- whose commit has finished, and both need the MVCC engine (transact
+-- says why). A single RW instance of the storage group serializes
+-- writes per lock name, and token fencing is an exact-string comparison
+-- against the row.
 
 local fiber = require('fiber')
 local uuid = require('uuid')
@@ -180,12 +183,35 @@ end
 local READ_CONFIRMED = box.txn_isolation_level.READ_CONFIRMED
 -- luacheck: pop
 
--- Every mutation is exactly one transaction: read-confirmed isolation
--- plus the sync flag. Nothing else runs inside, and the body never
--- yields between the read and the write. transact itself decides
+-- transact runs one mutation as exactly one transaction. It decides
 -- nothing about what a raised error means: it hands the very object
 -- back, and the caller classifies it.
 local function transact(mutation)
+    -- The options are an invariant of the service, not a tuning knob.
+    -- read-confirmed makes visible only transactions that finished
+    -- commit, and every dlm write is synchronous, so a lock answer
+    -- never rests on a grant or a delete a lost quorum or an RW failover
+    -- can still roll back; read-committed would read a commit that has
+    -- started and not finished.
+    --
+    -- The MVCC engine is what puts that boundary between written and
+    -- confirmed, and it is the only thing that notices two transactions
+    -- deciding on one lock row, so an instance running this code needs
+    -- use_mvcc_engine. Without the engine this option is inert and every
+    -- other fiber reads writes still in flight: an acquire answers IN_USE
+    -- about a row that never comes into existence, or takes a name over
+    -- a delete that never confirms. Without it every such writer commits
+    -- and the last write wins, so the conflict abort is_conflict
+    -- classifies never happens and the re-run it owes a caller is dead
+    -- code; and a body that ever yields after a write dies with a core
+    -- error no dlm error kind names.
+    --
+    -- Surviving an RW failover is the sync flag's job, not the
+    -- isolation level's. The body yields nothing today, and that is not
+    -- what makes a decision safe: the engine can suspend this fiber
+    -- inside its own critical section while another transaction holds
+    -- the row, after the read that decided the answer was already
+    -- taken.
     box.begin({
         txn_isolation = READ_CONFIRMED,
         is_sync = true,

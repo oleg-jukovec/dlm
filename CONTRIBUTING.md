@@ -112,6 +112,20 @@ environment and records the output in the review.
   table is its operator-facing form and the `dlm_metrics_readme`
   group asserts README still names every entry and states the
   caveats. Changing the catalog means changing README in the same PR.
+- The transaction options every mutation opens with are an invariant
+  pinned on both sides and they move together. `transact` in
+  `dlm/core.lua` is the only `box.begin` call site: the unit suite's
+  stub records the options of every begin it lets through, and
+  `test_a_conflict_aborted_attempt_re_runs_into_a_grant` asserts
+  they are `txn_isolation = READ_CONFIRMED` and `is_sync = true`.
+  The engine those options need is asserted on the booted examples:
+  `single_node_test.lua` on its one instance, `replicaset_test.lua`
+  on all three, the expirationd scratch cluster on the instance it
+  keeps. The option is inert without the engine: it alone separates
+  written from confirmed state and is the only thing that aborts a
+  clash of two transactions deciding on one lock row. Surviving an
+  RW failover is the sync flag's job, not the isolation level's. The
+  rationale sits in the `transact` comment.
 - Integration suites build on that same module: it holds the repository
   root, the cluster lifecycle (`setsearchroot = false`, a directory
   under the repository), and the net.box probes that pin a wire answer.

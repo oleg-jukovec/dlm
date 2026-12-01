@@ -353,8 +353,12 @@ other outcome is an error.
   RW failover. The service needs an elected read-write master owning
   the synchronous-transaction queue; with `replication.failover:
   election` even a single instance is such a master. Its decisions run
-  under read-confirmed isolation, so the lock service relies on the
-  MVCC engine, which both examples enable.
+  under read-confirmed isolation, and only the MVCC engine draws that
+  line between written and confirmed: an instance running DLM needs
+  `use_mvcc_engine: true`, which every example here sets. Without
+  the engine the isolation option is inert and a lock answer can rest
+  on a write the cluster never accepts, so the engine is a deployment
+  requirement, not a tuning knob.
 - Calls run where they arrive. A write on a follower fails with a core
   error; DLM neither redirects nor retries. A read on a follower answers
   from that instance's own confirmed copy, so it is as fresh as
