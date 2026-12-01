@@ -8,6 +8,7 @@ local t = require('luatest')
 local fiber = require('fiber')
 
 local fixture = require('test.integration.cluster_fixture')
+local errors = require('dlm.errors')
 
 local g = t.group('dlm_gc_pairing')
 local gs = t.group('dlm_gc_scratch')
@@ -320,7 +321,8 @@ function g.test_a_held_lock_survives_several_sweeps()
     local sweeps = 0
     while fiber.time() < until_at do
         fixture.call_error(g.caller, ACQUIRE,
-                           {'gc-held', HELD_TTL, {token = 'intruder'}}, 'IN_USE', 2)
+                           {'gc-held', HELD_TTL, {token = 'intruder'}},
+                           errors.IN_USE.type, errors.IN_USE.code)
         sweeps = sweeps + 1
         fiber.sleep(SCAN_DELAY)
     end
@@ -436,23 +438,28 @@ function g.test_the_wire_answers_stay_themselves_with_the_task_running()
     t.assert_equals(held.token, 'W')
 
     fixture.call_error(g.caller, ACQUIRE, {'gc-wire-held', HELD_TTL, {token = 'x'}},
-                       'IN_USE', 2)
+                       errors.IN_USE.type, errors.IN_USE.code)
     local refreshed = g.caller:call(ACQUIRE, {'gc-wire-held', HELD_TTL, {token = 'W'}})
     t.assert_equals(refreshed.token, 'W', 'a refresh with the own token is idempotent')
-    fixture.call_error(g.caller, RELEASE, {'gc-wire-held', 'x'}, 'STALE_TOKEN', 4)
+    fixture.call_error(g.caller, RELEASE, {'gc-wire-held', 'x'},
+                       errors.STALE_TOKEN.type, errors.STALE_TOKEN.code)
 
     local short = g.caller:call(ACQUIRE, {'gc-wire-expired', FLOOR_TTL, {token = 'E'}})
     t.assert_equals(short.token, 'E')
     fiber.sleep(FLOOR_TTL + 0.3)
-    fixture.call_error(g.caller, RELEASE, {'gc-wire-expired', 'E'}, 'NOT_FOUND', 3)
-    fixture.call_error(g.caller, RELEASE, {'gc-wire-absent', 'T'}, 'NOT_FOUND', 3)
+    fixture.call_error(g.caller, RELEASE, {'gc-wire-expired', 'E'},
+                       errors.NOT_FOUND.type, errors.NOT_FOUND.code)
+    fixture.call_error(g.caller, RELEASE, {'gc-wire-absent', 'T'},
+                       errors.NOT_FOUND.type, errors.NOT_FOUND.code)
 
-    fixture.call_error(g.caller, ACQUIRE, {'gc-wire-bad'}, 'ILLEGAL_PARAMS', 1)
-    fixture.call_error(g.caller, ACQUIRE, {'gc-wire-bad', 0}, 'ILLEGAL_PARAMS', 1)
+    fixture.call_error(g.caller, ACQUIRE, {'gc-wire-bad'},
+                       errors.ILLEGAL_PARAMS.type, errors.ILLEGAL_PARAMS.code)
+    fixture.call_error(g.caller, ACQUIRE, {'gc-wire-bad', 0},
+                       errors.ILLEGAL_PARAMS.type, errors.ILLEGAL_PARAMS.code)
     fixture.call_error(g.caller, ACQUIRE, {string.rep('n', 256), HELD_TTL},
-                       'ILLEGAL_PARAMS', 1)
+                       errors.ILLEGAL_PARAMS.type, errors.ILLEGAL_PARAMS.code)
     fixture.call_error(g.caller, RELEASE, {'gc-wire-held', 'W', 'extra'},
-                       'ILLEGAL_PARAMS', 1)
+                       errors.ILLEGAL_PARAMS.type, errors.ILLEGAL_PARAMS.code)
 
     t.assert(g.caller:call(RELEASE, {'gc-wire-held', 'W'}) == nil,
              'the wire probes left the held lock where the caller took it')
@@ -547,8 +554,10 @@ function g.test_a_dropped_space_leaves_the_procedures_and_the_task_alive()
         return g.rw:eval('return box.space.dlm_locks') == nil
     end, 'the lock space to be dropped')
 
-    fixture.call_error(cn, ACQUIRE, {'gc-free-probe', HELD_TTL}, 'NOT_INITIALIZED', 5)
-    fixture.call_error(cn, RELEASE, {'gc-free-probe', 'T'}, 'NOT_INITIALIZED', 5)
+    fixture.call_error(cn, ACQUIRE, {'gc-free-probe', HELD_TTL},
+                       errors.NOT_INITIALIZED.type, errors.NOT_INITIALIZED.code)
+    fixture.call_error(cn, RELEASE, {'gc-free-probe', 'T'},
+                       errors.NOT_INITIALIZED.type, errors.NOT_INITIALIZED.code)
     t.assert_equals(g.rw:eval("return box.info.status == 'running'"), true,
                     'the master keeps running with the space gone')
     t.assert(g.rw:grep_log('expirationd', math.huge) ~= nil,

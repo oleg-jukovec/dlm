@@ -131,10 +131,49 @@ function fixture.connect(srv, user, password)
     end
 end
 
+-- The halves dlm owns: every kind the service raises carries the prefix
+-- and a code built on this base, and no core answer may carry either.
+-- Kept here rather than read from the module so a wire answer is checked
+-- against the contract and not against the code under test.
+local DLM_TYPE_PREFIX = 'DLM_'
+local DLM_CODE_BASE = 0x444C4D
+
+-- fixture.assert_dlm_pair checks that a published pair is dlm's own: a
+-- prefixed name and a number in the range above the base. It is what
+-- makes "no dlm verdict anywhere in the suites answers with a name or a
+-- number the core could mean" a property of every assertion rather than
+-- of one.
+function fixture.assert_dlm_pair(kind_type, kind_code)
+    t.assert_type(kind_type, 'string', 'a dlm kind names its type')
+    t.assert(kind_type:sub(1, #DLM_TYPE_PREFIX) == DLM_TYPE_PREFIX,
+             ('a dlm type carries the %q prefix, got %s')
+             :format(DLM_TYPE_PREFIX, tostring(kind_type)))
+    t.assert(kind_code > DLM_CODE_BASE and kind_code <= DLM_CODE_BASE + 64,
+             ('a dlm code sits in the range above %d, got %s')
+             :format(DLM_CODE_BASE, tostring(kind_code)))
+end
+
+-- fixture.assert_wire_error checks a wire answer against a dlm kind.
 function fixture.assert_wire_error(err, kind_type, kind_code)
     t.assert_type(err, 'cdata', 'net.box must hand back a box.error')
     t.assert_equals(err.type, kind_type)
     t.assert_equals(err.code, kind_code)
+    fixture.assert_dlm_pair(kind_type, kind_code)
+end
+
+-- fixture.assert_core_error checks a wire answer the core decided itself:
+-- the core keeps its own class name and its own number, and neither half
+-- is one dlm claims, so the core refusal cannot be read as a dlm verdict
+-- nor the reverse.
+function fixture.assert_core_error(err, core_type, core_code)
+    t.assert_type(err, 'cdata', 'net.box must hand back a box.error')
+    t.assert_equals(err.type, core_type)
+    t.assert_equals(err.code, core_code)
+    t.assert(not core_type:find(DLM_TYPE_PREFIX, 1, true),
+             ('a core type name carries no dlm prefix, got %s'):format(core_type))
+    t.assert(core_code < DLM_CODE_BASE,
+             ('a core error number sits below the dlm base %d, got %s')
+             :format(DLM_CODE_BASE, tostring(core_code)))
 end
 
 -- call_error asserts the raised type/code and hands the error back so a
@@ -143,6 +182,15 @@ function fixture.call_error(cn, name, args, kind_type, kind_code)
     local ok, err = pcall(cn.call, cn, name, args)
     t.assert(not ok, ('CALL %s must fail'):format(name))
     fixture.assert_wire_error(err, kind_type, kind_code)
+    return err
+end
+
+-- call_core_error is the same probe for an answer the core itself
+-- decided rather than one of dlm's kinds.
+function fixture.call_core_error(cn, name, args, core_type, core_code)
+    local ok, err = pcall(cn.call, cn, name, args)
+    t.assert(not ok, ('CALL %s must fail'):format(name))
+    fixture.assert_core_error(err, core_type, core_code)
     return err
 end
 

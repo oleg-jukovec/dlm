@@ -41,6 +41,18 @@ local CATALOG = {
 
 local DLM_MODULES = {'dlm', 'dlm.core', 'dlm.errors', 'dlm.metrics'}
 
+-- dlm_kinds lists the kinds of one dlm.errors instance as {name, kind}
+-- pairs.
+local function dlm_kinds(errors)
+    local kinds = {}
+    for kind_name, kind in pairs(errors) do
+        if type(kind) == 'table' then
+            kinds[#kinds + 1] = {name = kind_name, kind = kind}
+        end
+    end
+    return kinds
+end
+
 -- swap_dlm unloads the dlm modules so that the next require binds them
 -- to the metrics module the loader supplies, and hands back a restorer
 -- that puts the instances the other suites keep using back in place.
@@ -468,12 +480,7 @@ function g.test_error_accounting_labels_the_raised_kind()
     m.clear()
     metrics.register()
 
-    local kinds = {}
-    for kind_name, kind in pairs(errors) do
-        if type(kind) == 'table' then
-            kinds[#kinds + 1] = {name = kind_name, kind = kind}
-        end
-    end
+    local kinds = dlm_kinds(errors)
     t.assert_equals(#kinds, 6, 'dlm raises six kinds')
 
     for _, entry in ipairs(kinds) do
@@ -496,7 +503,8 @@ function g.test_error_accounting_labels_the_raised_kind()
     local before = observations()
     local accepted = pcall(core.acquire, 'k', 0)
     t.assert(not accepted, 'a ttl below the floor is refused')
-    local illegal = 'dlm_errors_total{type=ILLEGAL_PARAMS}'
+    local illegal = observation_key('dlm_errors_total',
+                                    {type = errors.ILLEGAL_PARAMS.type})
     if labels_supported then
         t.assert_equals(observations()[illegal], (before[illegal] or 0) + 1,
                         'a refusal raised through acquire is accounted at its raise site')
@@ -648,7 +656,8 @@ function gb.test_a_registry_that_refuses_collectors_is_inert()
     broken_metrics.expired(1)
     local raised, err = pcall(broken_errors.new, broken_errors.STALE_TOKEN, 'a typed error')
     t.assert(not raised, 'the kind still raises')
-    t.assert_equals(err.type, 'STALE_TOKEN', 'and the accounting did not replace it')
+    t.assert_equals(err.type, broken_errors.STALE_TOKEN.type,
+                    'and the accounting did not replace it')
     t.assert_equals(broken_metrics.register(), false, 'and stays not live')
     t.assert_equals(next(broken.registered), nil, 'nothing is left registered')
     t.assert_equals(next(broken.bumps), nil, 'no bump reached the module')
@@ -697,7 +706,8 @@ function go.test_collectors_that_raise_on_a_bump_are_inert()
     bumping_metrics.expired(2)
     local raised, err = pcall(bumping_errors.new, bumping_errors.READ_ONLY, 'read only')
     t.assert(not raised, 'the kind still raises')
-    t.assert_equals(err.type, 'READ_ONLY', 'and the failed bump did not replace it')
+    t.assert_equals(err.type, bumping_errors.READ_ONLY.type,
+                    'and the failed bump did not replace it')
     t.assert_equals(next(bumping.bumps), nil, 'no bump reached the broken collectors')
 end
 
@@ -746,7 +756,8 @@ function gd.test_a_module_without_label_declarations_publishes_the_rest()
     unlabeled_metrics.granted()
     local raised, err = pcall(unlabeled_errors.new, unlabeled_errors.IN_USE, 'a conflict')
     t.assert(not raised, 'the kind still raises')
-    t.assert_equals(err.type, 'IN_USE', 'and the accounting did not replace it')
+    t.assert_equals(err.type, unlabeled_errors.IN_USE.type,
+                    'and the accounting did not replace it')
     t.assert_equals(unlabeled.bumps['dlm_locks_granted_total'], 2, 'the live counters bump')
     t.assert_equals(unlabeled.bumps['dlm_errors_total'], nil,
                     'the errors counter stays untouched')
@@ -798,7 +809,8 @@ function gu.test_a_module_that_reports_no_version_publishes_the_rest()
     unparsable_metrics.granted()
     local raised, err = pcall(unparsable_errors.new, unparsable_errors.IN_USE, 'a conflict')
     t.assert(not raised, 'the kind still raises')
-    t.assert_equals(err.type, 'IN_USE', 'and the accounting did not replace it')
+    t.assert_equals(err.type, unparsable_errors.IN_USE.type,
+                    'and the accounting did not replace it')
     t.assert_equals(unparsable.bumps['dlm_locks_granted_total'], 2, 'the live counters bump')
     t.assert_equals(unparsable.bumps['dlm_errors_total'], nil,
                     'the errors counter stays untouched')
@@ -856,7 +868,8 @@ function gv.test_a_module_refusing_the_version_read_publishes_the_rest()
     refusing_metrics.granted()
     local raised, err = pcall(refusing_errors.new, refusing_errors.IN_USE, 'a conflict')
     t.assert(not raised, 'the kind still raises')
-    t.assert_equals(err.type, 'IN_USE', 'and the refused read did not replace it')
+    t.assert_equals(err.type, refusing_errors.IN_USE.type,
+                    'and the refused read did not replace it')
     t.assert_equals(refusing.bumps['dlm_locks_granted_total'], 2, 'the live counters bump')
     t.assert_equals(refusing.bumps['dlm_errors_total'], nil,
                     'the errors counter stays untouched')
@@ -906,12 +919,7 @@ function gl.test_a_module_at_the_label_floor_accounts_each_kind_under_its_label(
     t.assert_equals(labeled.bumps['dlm_locks_granted_total'], 1,
                     'an unlabeled hook lands under its own name')
 
-    local kinds = {}
-    for kind_name, kind in pairs(labeled_errors) do
-        if type(kind) == 'table' then
-            kinds[#kinds + 1] = {name = kind_name, kind = kind}
-        end
-    end
+    local kinds = dlm_kinds(labeled_errors)
     t.assert_equals(#kinds, 6, 'dlm raises six kinds')
     for _, entry in ipairs(kinds) do
         local raised = pcall(labeled_errors.new, entry.kind, 'accounted ' .. entry.name)

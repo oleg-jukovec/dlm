@@ -112,6 +112,17 @@ environment and records the output in the review.
   table is its operator-facing form and the `dlm_metrics_readme`
   group asserts README still names every entry and states the
   caveats. Changing the catalog means changing README in the same PR.
+- A dlm error kind publishes its pair in one place: the kind tables of
+  `dlm/errors.lua`, built from one module-level code base plus an
+  append-only position, so a kind added there is namespaced by
+  construction. A test that expects a dlm answer reads both halves from
+  the module (`errors.IN_USE.type`) rather than writing a `type` string
+  or a code down as a literal, and `test/unit/dlm_errors_test.lua`
+  sweeps every Lua source under `dlm/` and `test/` for one that does.
+  That file also audits both halves against the `box.error` registry of
+  the running Tarantool: a build that ever claims a `DLM_*` name or
+  dlm's code range fails the suite instead of quietly blurring a core
+  refusal and a dlm verdict.
 - The transaction options every mutation opens with are an invariant
   pinned on both sides and they move together. `transact` in
   `dlm/core.lua` is the only `box.begin` call site: the unit suite's

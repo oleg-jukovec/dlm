@@ -1,42 +1,51 @@
 --- The six error kinds the dlm service raises, plus the two helpers
 --- over them.
 ---
---- Every error carries a `type` string and a numeric `code`. The
---- `type` is the contract. The `code` is dlm's own ordinal, counted up
---- from one in a scheme the core does not take part in, assigned once
---- here and stable from then on: nobody should read one as a core error
---- number. ILLEGAL_PARAMS is the one number taken from the core
---- namespace, the value of box.error.ILLEGAL_PARAMS. Even there the
---- two never meet: what the core raises under that name carries a core
---- `type` string, and the core has no constant under any of the other
---- five names, so no core error and no dlm kind ever share the pair
---- errors.is matches on. Classify by `type`, never by `code`.
+--- Each kind is one table carrying both halves of its pair, so a caller
+--- that has to name, check or label an answer reads the string and the
+--- number from dlm instead of restating one it typed itself.
 ---
---- `box.error.new({type = ..., code = ..., message = ...})` keeps
---- both `type` and `code` across IPROTO, so the same kind tables
---- serve the in-process surface and the wire procedures. Messages are
---- for humans and may change.
+--- Every error carries a `type` string and a numeric `code`, and
+--- `box.error.new({type = ..., code = ..., message = ...})` keeps both
+--- across IPROTO, so the same kind tables serve the in-process surface
+--- and the wire procedures. Both halves are dlm's own rather than the
+--- core's: the `type` is the Lua kind name with the `DLM_` prefix, and
+--- the `code` is a base that spells `DLM` in ASCII plus the kind's
+--- ordinal, a number outside the range the core's error registry has
+--- reached. Whatever the core itself decides keeps the core's own pair,
+--- so a reader holding only a number -- a log line, a metric label, a
+--- connector with no dlm table -- never mistakes one for the other.
+---
+--- The base never moves and ordinals are append-only: a code that has
+--- reached a log line or a metric label is a contract. Classify by
+--- `type`; errors.is matches the whole pair, so a core error under a
+--- core class name and a foreign error that copied one half of a dlm
+--- pair are both refused. Messages are for humans and may change.
 local metrics = require('dlm.metrics')
 
 local errors = {}
 
--- One ordinal per kind, counted up from one. They are tags inside the
--- error payload, not classification keys. Only ILLEGAL_PARAMS reaches
--- for the core namespace, and it takes the core's own constant of that
--- name rather than inventing a number the core would read differently.
-local ILLEGAL_PARAMS_CODE = box.error.ILLEGAL_PARAMS
-local IN_USE_CODE = 2
-local NOT_FOUND_CODE = 3
-local STALE_TOKEN_CODE = 4
-local NOT_INITIALIZED_CODE = 5
-local READ_ONLY_CODE = 6
+-- 'DLM' in ASCII, so a published code names its owner. The `code` the
+-- wire carries is a uint32 that wraps at 2^32, which is why the
+-- ordinals stay a small range above the base.
+local CODE_BASE = 0x444C4D
 
-errors.ILLEGAL_PARAMS = {type = 'ILLEGAL_PARAMS', code = ILLEGAL_PARAMS_CODE}
-errors.IN_USE = {type = 'IN_USE', code = IN_USE_CODE}
-errors.NOT_FOUND = {type = 'NOT_FOUND', code = NOT_FOUND_CODE}
-errors.STALE_TOKEN = {type = 'STALE_TOKEN', code = STALE_TOKEN_CODE}
-errors.NOT_INITIALIZED = {type = 'NOT_INITIALIZED', code = NOT_INITIALIZED_CODE}
-errors.READ_ONLY = {type = 'READ_ONLY', code = READ_ONLY_CODE}
+-- One ordinal per kind, assigned once and never renumbered: the two halves
+-- follow from the name and the ordinal, so a kind added here is namespaced
+-- by construction.
+local ORDINALS = {
+    ILLEGAL_PARAMS = 1,
+    IN_USE = 2,
+    NOT_FOUND = 3,
+    STALE_TOKEN = 4,
+    NOT_INITIALIZED = 5,
+    READ_ONLY = 6,
+}
+
+-- A kind table is the only place its pair is published.
+for kind, ordinal in pairs(ORDINALS) do
+    errors[kind] = {type = 'DLM_' .. kind, code = CODE_BASE + ordinal}
+end
 
 -- errors.new raises: the service reports every wrong outcome as an
 -- error, never as a second return value. It is the single funnel of

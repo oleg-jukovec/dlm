@@ -8,6 +8,7 @@ local t = require('luatest')
 local fiber = require('fiber')
 
 local fixture = require('test.integration.cluster_fixture')
+local errors = require('dlm.errors')
 
 local g = t.group('dlm_single_node')
 
@@ -108,7 +109,7 @@ function g.test_lock_cycle_on_one_instance()
     t.assert_equals(#taken.token, 36, 'a fresh acquire mints a uuid token')
 
     fixture.call_error(g.caller, ACQUIRE, {'cycle', TTL, {token = 'intruder'}},
-                       'IN_USE', 2)
+                       errors.IN_USE.type, errors.IN_USE.code)
 
     local refreshed = g.caller:call(ACQUIRE, {'cycle', TTL, {token = taken.token}})
     t.assert_equals(refreshed.token, taken.token,
@@ -116,7 +117,8 @@ function g.test_lock_cycle_on_one_instance()
 
     t.assert(g.caller:call(RELEASE, {'cycle', taken.token}) == nil,
              'release returns NULL')
-    fixture.call_error(g.caller, RELEASE, {'cycle', taken.token}, 'NOT_FOUND', 3)
+    fixture.call_error(g.caller, RELEASE, {'cycle', taken.token},
+                       errors.NOT_FOUND.type, errors.NOT_FOUND.code)
 
     local first = g.caller:call(ACQUIRE, {'expiring', 1})
     fiber.sleep(3)
@@ -159,7 +161,7 @@ function g.test_exclusivity_holds_under_a_waiter_race()
                        :format(answered(outs[1]), answered(outs[2]))
     t.assert_equals(#granted, 1, ('%s: exactly one waiter may take the lock'):format(detail))
     t.assert_equals(#refused, 1, ('%s: the other waiter must lose'):format(detail))
-    fixture.assert_wire_error(refused[1].res, 'IN_USE', 2)
+    fixture.assert_wire_error(refused[1].res, errors.IN_USE.type, errors.IN_USE.code)
     t.assert(refused[1].elapsed >= 5 and refused[1].elapsed <= 7,
              ('the loser is answered at its own deadline, waited %.3f s')
                  :format(refused[1].elapsed))
@@ -212,7 +214,7 @@ function g.test_one_immediate_acquirer_loses_a_blind_race()
         end
         t.assert_equals(#granted, 1, ('%s: exactly one CALL may grant'):format(detail))
         t.assert_equals(#refused, 1, ('%s: exactly one CALL may fail'):format(detail))
-        fixture.assert_wire_error(refused[1].res, 'IN_USE', 2)
+        fixture.assert_wire_error(refused[1].res, errors.IN_USE.type, errors.IN_USE.code)
         g.caller:call(RELEASE, {name, granted[1].res.token})
     end
 end
@@ -239,7 +241,8 @@ function g.test_lock_table_survives_an_abrupt_restart()
     end, 'the restarted instance to lead and own the queue again')
 
     local cn = fixture.connect(g.solo, CALLER, CALLER_PASSWORD)
-    fixture.call_error(cn, ACQUIRE, {'carry', TTL, {token = 'foreign'}}, 'IN_USE', 2)
+    fixture.call_error(cn, ACQUIRE, {'carry', TTL, {token = 'foreign'}},
+                       errors.IN_USE.type, errors.IN_USE.code)
     local refreshed = cn:call(ACQUIRE, {'carry', 3600, {token = 'PT'}})
     t.assert_equals(refreshed.token, 'PT',
                     'the holder refreshes on the same token after the restart')

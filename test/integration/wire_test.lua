@@ -8,6 +8,7 @@ local fiber = require('fiber')
 local cbuilder = require('luatest.cbuilder')
 
 local fixture = require('test.integration.cluster_fixture')
+local errors = require('dlm.errors')
 
 local g = t.group('dlm_wire')
 local gf = t.group('dlm_failover')
@@ -101,6 +102,16 @@ local function timed_error(cn, name, args, kind_type, kind_code)
     local out = fixture.timed_call(cn, name, args)
     t.assert(not out.ok, ('CALL %s must fail'):format(name))
     fixture.assert_wire_error(out.res, kind_type, kind_code)
+    return out.res, out.elapsed, out.finished
+end
+
+-- timed_core_error is the same probe for an answer the core decided, so
+-- its timing can be pinned next to a dlm verdict without confusing the
+-- two pairs.
+local function timed_core_error(cn, name, args, core_type, core_code)
+    local out = fixture.timed_call(cn, name, args)
+    t.assert(not out.ok, ('CALL %s must fail'):format(name))
+    fixture.assert_core_error(out.res, core_type, core_code)
     return out.res, out.elapsed, out.finished
 end
 
@@ -244,8 +255,8 @@ function g.test_globals_on_either_instance()
                 == require('dlm').iterate_expired
         ]]), true, ('%s: the GC hook key resolves to the exported cutter'):format(srv.alias))
     end
-    local err = fixture.call_error(g.caller, 'dlm.iterate_expired', {'dlm_locks'},
-                                   'AccessDeniedError', 42)
+    local err = fixture.call_core_error(g.caller, 'dlm.iterate_expired', {'dlm_locks'},
+                                        'AccessDeniedError', 42)
     t.assert(tostring(err):find('is denied', 1, true) ~= nil,
              ('the hook key answers as a name the CALLer has no grant on: %s')
              :format(tostring(err)))
@@ -294,10 +305,12 @@ function g.test_the_in_process_surface_serves_the_same_lock_as_the_wire()
     ]])
     t.assert_equals(#minted.token, 36,
                     'the in-process path mints a token of the same shape')
-    t.assert_equals(minted.conflict, 'IN_USE')
-    t.assert_equals(minted.code, 2)
+    t.assert_equals(minted.conflict, errors.IN_USE.type)
+    t.assert_equals(minted.code, errors.IN_USE.code)
+    fixture.assert_dlm_pair(minted.conflict, minted.code)
     fixture.call_error(g.caller, ACQUIRE,
-                       {'in-process', TTL, {token = 'wire-token'}}, 'IN_USE', 2)
+                       {'in-process', TTL, {token = 'wire-token'}},
+                       errors.IN_USE.type, errors.IN_USE.code)
     t.assert_equals(row_of(g.rw, 'in-process').token, minted.token,
                     'the wire reads the row the module wrote')
     t.assert(g.caller:call(RELEASE, {'in-process', minted.token}) == nil,
@@ -312,7 +325,7 @@ function g.test_the_in_process_surface_serves_the_same_lock_as_the_wire()
         return {conflict = ok and 'acquire succeeded' or err.type,
                 release_ok = done[1], result = done[2]}
     ]])
-    t.assert_equals(released.conflict, 'IN_USE',
+    t.assert_equals(released.conflict, errors.IN_USE.type,
                     'a wire holder conflicts with an in-process acquire')
     t.assert_equals(released.release_ok, true)
     t.assert(released.result == nil, 'in-process release returns nothing')
@@ -360,7 +373,7 @@ function g.test_acquire_foreign_token_reports_in_use()
     local holder = g.caller:call(ACQUIRE, {'held', TTL, {token = 'T1'}})
     t.assert_equals(holder.token, 'T1')
     local err = fixture.call_error(g.caller, ACQUIRE,
-                                   {'held', TTL, {token = 'T2'}}, 'IN_USE', 2)
+                                   {'held', TTL, {token = 'T2'}}, errors.IN_USE.type, errors.IN_USE.code)
     t.assert(err.message:find('held') ~= nil,
              ('the message names the lock: %s'):format(err.message))
     t.assert_equals(row_of(g.rw, 'held').token, 'T1', 'the holder keeps the row')
@@ -373,7 +386,7 @@ end
 function g.test_acquire_without_a_token_on_held_lock_reports_in_use()
     local held = g.caller:call(ACQUIRE, {'nilheld', TTL, {token = 'T1'}})
     t.assert_equals(held.token, 'T1')
-    fixture.call_error(g.caller, ACQUIRE, {'nilheld', TTL}, 'IN_USE', 2)
+    fixture.call_error(g.caller, ACQUIRE, {'nilheld', TTL}, errors.IN_USE.type, errors.IN_USE.code)
     t.assert_equals(row_of(g.rw, 'nilheld').token, 'T1')
     g.caller:call(RELEASE, {'nilheld', 'T1'})
 end
@@ -425,8 +438,10 @@ end
 -- what nobody holds is NOT_FOUND whichever token is presented, and
 -- that release creates nothing.
 function g.test_release_unknown_lock_reports_not_found()
-    fixture.call_error(g.caller, RELEASE, {'never-taken', 'T1'}, 'NOT_FOUND', 3)
-    fixture.call_error(g.caller, RELEASE, {'never-taken', 'OTHER'}, 'NOT_FOUND', 3)
+    fixture.call_error(g.caller, RELEASE, {'never-taken', 'T1'},
+                       errors.NOT_FOUND.type, errors.NOT_FOUND.code)
+    fixture.call_error(g.caller, RELEASE, {'never-taken', 'OTHER'},
+                       errors.NOT_FOUND.type, errors.NOT_FOUND.code)
     t.assert_equals(row_of(g.rw, 'never-taken'), nil)
 end
 
@@ -438,7 +453,7 @@ function g.test_release_expired_lock_reports_not_found()
     t.assert_equals(res.token, 'T1')
     fiber.sleep(3)
     local err = fixture.call_error(g.caller, RELEASE, {'shortlived', 'T1'},
-                                   'NOT_FOUND', 3)
+                                   errors.NOT_FOUND.type, errors.NOT_FOUND.code)
     t.assert(err.message:find('expired') ~= nil,
              ('the message must say why: %s'):format(err.message))
     t.assert_equals(row_of(g.rw, 'shortlived').token, 'T1',
@@ -469,7 +484,7 @@ end
 function g.test_release_superseded_token_reports_stale_token()
     g.caller:call(ACQUIRE, {'superseded', TTL, {token = 'T2'}})
     local err = fixture.call_error(g.caller, RELEASE, {'superseded', 'T1'},
-                                   'STALE_TOKEN', 4)
+                                   errors.STALE_TOKEN.type, errors.STALE_TOKEN.code)
     t.assert(err.message:find('superseded') ~= nil,
              ('the message names the lock: %s'):format(err.message))
     t.assert_equals(row_of(g.rw, 'superseded').token, 'T2',
@@ -516,7 +531,7 @@ function g.test_argument_errors_report_over_the_wire()
     }
     for _, probe in ipairs(bad) do
         local _, elapsed = timed_error(g.caller, probe[2], probe[3],
-                                       'ILLEGAL_PARAMS', 1)
+                                       errors.ILLEGAL_PARAMS.type, errors.ILLEGAL_PARAMS.code)
         assert_at_once(elapsed, ('%s on %s'):format(probe[1], probe[2]))
     end
     for _, name in ipairs({'arity1', 'badttl', 'badtoken', 'badopts'}) do
@@ -536,11 +551,11 @@ end
 function g.test_typed_errors_survive_the_wire()
     g.caller:call(ACQUIRE, {'typed', TTL, {token = 'T1'}})
     local probes = {
-        {'IN_USE', 2, ACQUIRE, {'typed', TTL, {token = 'T2'}}},
-        {'NOT_FOUND', 3, RELEASE, {'absent-typed', 'T1'}},
-        {'STALE_TOKEN', 4, RELEASE, {'typed', 'T2'}},
-        {'ILLEGAL_PARAMS', 1, ACQUIRE, {'typed', 0, {token = 'T1'}}},
-        {'ILLEGAL_PARAMS', 1, RELEASE, {'typed'}},
+        {errors.IN_USE.type, errors.IN_USE.code, ACQUIRE, {'typed', TTL, {token = 'T2'}}},
+        {errors.NOT_FOUND.type, errors.NOT_FOUND.code, RELEASE, {'absent-typed', 'T1'}},
+        {errors.STALE_TOKEN.type, errors.STALE_TOKEN.code, RELEASE, {'typed', 'T2'}},
+        {errors.ILLEGAL_PARAMS.type, errors.ILLEGAL_PARAMS.code, ACQUIRE, {'typed', 0, {token = 'T1'}}},
+        {errors.ILLEGAL_PARAMS.type, errors.ILLEGAL_PARAMS.code, RELEASE, {'typed'}},
     }
     for _, probe in ipairs(probes) do
         local kind_type, kind_code, name, args = probe[1], probe[2],
@@ -562,7 +577,7 @@ function g.test_stored_procedure_names_are_not_callable()
     for _, name in ipairs({'dlm', 'dlm_acquire', 'dlm.list', 'dlm.acquireX',
                            'acquire', 'dlm.init', 'dlm.free', 'init',
                            'free'}) do
-        local err = fixture.call_error(g.admin, name, {}, 'ClientError', 33)
+        local err = fixture.call_core_error(g.admin, name, {}, 'ClientError', 33)
         t.assert(err.message:find('is not defined') ~= nil,
                  ('the not-defined error is expected for %s, got: %s')
                  :format(name, err.message))
@@ -580,13 +595,13 @@ function g.test_ungranted_user_is_denied_before_anything_else()
         {ACQUIRE, {'fenced', TTL, {token = 'T9'}}},
         {RELEASE, {'fenced', 'T1'}},
     }) do
-        local err = fixture.call_error(g.stranger, probe[1], probe[2],
-                                       'AccessDeniedError', 42)
+        local err = fixture.call_core_error(g.stranger, probe[1], probe[2],
+                                            'AccessDeniedError', 42)
         t.assert(err.message:find('Execute access to function') ~= nil,
                  ('the core denial is expected, got: %s'):format(err.message))
     end
-    local err = fixture.call_error(g.caller, 'dlm.acquireX', {},
-                                   'AccessDeniedError', 42)
+    local err = fixture.call_core_error(g.caller, 'dlm.acquireX', {},
+                                        'AccessDeniedError', 42)
     t.assert(err.message:find('denied') ~= nil,
              ('a name outside the grant must stay denied, got: %s')
              :format(err.message))
@@ -602,7 +617,7 @@ function g.test_granted_user_without_space_rights_writes_through_the_function()
         return g.caller.space.dlm_locks:select{}
     end)
     t.assert(not ok, 'a CALL grant must not read dlm_locks directly')
-    fixture.assert_wire_error(read_err, 'AccessDeniedError', 42)
+    fixture.assert_core_error(read_err, 'AccessDeniedError', 42)
     t.assert(read_err.message:find("Read access to space 'dlm_locks'") ~= nil,
              ('the denial must be about the space: %s')
              :format(read_err.message))
@@ -615,8 +630,9 @@ end
 function g.test_free_window_reports_not_initialized()
     g.rw:eval('require("dlm").free()')
     fixture.call_error(g.caller, ACQUIRE, {'gap', TTL, {token = 'T1'}},
-                       'NOT_INITIALIZED', 5)
-    fixture.call_error(g.caller, RELEASE, {'gap', 'T1'}, 'NOT_INITIALIZED', 5)
+                       errors.NOT_INITIALIZED.type, errors.NOT_INITIALIZED.code)
+    fixture.call_error(g.caller, RELEASE, {'gap', 'T1'},
+                       errors.NOT_INITIALIZED.type, errors.NOT_INITIALIZED.code)
     for _, srv in ipairs({g.m1, g.m2}) do
         t.assert_equals(srv:eval([[
             return box.space.dlm_locks == nil
@@ -644,8 +660,8 @@ end
 -- read-only error, without leaving a row on the leader.
 function g.test_follower_refuses_writes_at_the_procedure()
     local cn = fixture.connect(g.follower, CALLER, CALLER_PASSWORD)
-    local err = fixture.call_error(cn, ACQUIRE, {'roproc', TTL, {token = 'T1'}},
-                                   'ClientError', 7)
+    local err = fixture.call_core_error(cn, ACQUIRE, {'roproc', TTL, {token = 'T1'}},
+                                        'ClientError', 7)
     t.assert(err.message:find('read%-only') ~= nil,
              ('the core read-only error is expected, got: %s')
              :format(err.message))
@@ -666,7 +682,9 @@ function g.test_follower_init_and_free_report_read_only()
         end
         return table.concat(out, ' ')
     ]])
-    t.assert_equals(verdicts, 'true/READ_ONLY/6 true/READ_ONLY/6')
+    local read_only = ('true/%s/%s')
+        :format(errors.READ_ONLY.type, errors.READ_ONLY.code)
+    t.assert_equals(verdicts, read_only .. ' ' .. read_only)
 end
 
 -- test_immediate_conflict_never_waits checks that an absent options map
@@ -675,10 +693,11 @@ function g.test_immediate_conflict_never_waits()
     local holder = g.caller:call(ACQUIRE, {'nowait', TTL, {token = 'A'}})
     t.assert_equals(holder.token, 'A')
 
-    local _, elapsed = timed_error(g.caller, ACQUIRE, {'nowait', TTL}, 'IN_USE', 2)
+    local _, elapsed = timed_error(g.caller, ACQUIRE, {'nowait', TTL},
+                                   errors.IN_USE.type, errors.IN_USE.code)
     assert_at_once(elapsed, 'a conflict with no options map')
     _, elapsed = timed_error(g.caller, ACQUIRE, {'nowait', TTL, {timeout = 0}},
-                             'IN_USE', 2)
+                             errors.IN_USE.type, errors.IN_USE.code)
     assert_at_once(elapsed, 'a conflict with timeout 0')
 
     t.assert_equals(row_of(g.rw, 'nowait').token, 'A', 'the holder keeps the row')
@@ -692,13 +711,13 @@ function g.test_the_wire_refuses_the_old_argument_shape()
     t.assert_equals(holder.token, 'A')
 
     local _, elapsed = timed_error(g.caller, ACQUIRE, {'oldshape', TTL, 'T1'},
-                                   'ILLEGAL_PARAMS', 1)
+                                   errors.ILLEGAL_PARAMS.type, errors.ILLEGAL_PARAMS.code)
     assert_at_once(elapsed, 'a token where the options map belongs')
     _, elapsed = timed_error(g.caller, ACQUIRE, {'oldshape', TTL, {tiemout = 5}},
-                             'ILLEGAL_PARAMS', 1)
+                             errors.ILLEGAL_PARAMS.type, errors.ILLEGAL_PARAMS.code)
     assert_at_once(elapsed, 'a mistyped option name')
     _, elapsed = timed_error(g.caller, ACQUIRE, {'wire-free', TTL, 'T1'},
-                             'ILLEGAL_PARAMS', 1)
+                             errors.ILLEGAL_PARAMS.type, errors.ILLEGAL_PARAMS.code)
     assert_at_once(elapsed, 'a token where the options map belongs, free name')
 
     t.assert_equals(row_of(g.rw, 'wire-free'), nil, 'a refused CALL writes no row')
@@ -724,7 +743,8 @@ function g.test_a_release_wakes_a_waiter()
              ('the waiter woke %.3f s after the release, within %s s of it')
              :format(out.finished - released_at, WAKE_SLACK))
     t.assert_equals(row_of(g.rw, 'waited').token, 'W', 'the waiter holds the row')
-    fixture.call_error(g.caller, RELEASE, {'waited', 'A'}, 'STALE_TOKEN', 4)
+    fixture.call_error(g.caller, RELEASE, {'waited', 'A'},
+                       errors.STALE_TOKEN.type, errors.STALE_TOKEN.code)
     g.caller:call(RELEASE, {'waited', 'W'})
 end
 
@@ -748,7 +768,8 @@ function g.test_an_expiry_wakes_a_waiter_without_a_release()
              :format(out.elapsed))
     t.assert_equals(row_of(g.rw, 'dying').token, 'W', 'the waiter holds the row')
 
-    fixture.call_error(g.caller, RELEASE, {'dying', holder.token}, 'STALE_TOKEN', 4)
+    fixture.call_error(g.caller, RELEASE, {'dying', holder.token},
+                       errors.STALE_TOKEN.type, errors.STALE_TOKEN.code)
     local refreshed, elapsed = timed_ok(g.caller, ACQUIRE,
                                        {'dying', TTL, {token = 'W', timeout = 5}})
     t.assert_equals(refreshed.token, 'W')
@@ -764,13 +785,14 @@ function g.test_a_waited_conflict_is_a_plain_in_use()
     t.assert_equals(holder.token, 'A')
     local err, elapsed = timed_error(g.caller, ACQUIRE,
                                      {'impatient', TTL, {token = 'W', timeout = 1}},
-                                     'IN_USE', 2)
+                                     errors.IN_USE.type, errors.IN_USE.code)
     assert_deadline_kept(elapsed, 1, 1, 'a caller that waited and lost')
     t.assert(err.message:find('impatient') ~= nil,
              ('the message names the lock: %s'):format(err.message))
     t.assert_equals(row_of(g.rw, 'impatient').token, 'A', 'waiting wrote nothing')
 
-    fixture.call_error(g.caller, RELEASE, {'impatient', 'W'}, 'STALE_TOKEN', 4)
+    fixture.call_error(g.caller, RELEASE, {'impatient', 'W'},
+                       errors.STALE_TOKEN.type, errors.STALE_TOKEN.code)
     g.caller:call(RELEASE, {'impatient', 'A'})
 end
 
@@ -820,7 +842,7 @@ function g.test_concurrent_waiters_have_one_winner()
                     'the granted waiter is the one holding the row')
     t.assert_equals(#refused, 2, 'the other two are refused')
     for _, out in ipairs(refused) do
-        fixture.assert_wire_error(out.res, 'IN_USE', 2)
+        fixture.assert_wire_error(out.res, errors.IN_USE.type, errors.IN_USE.code)
         assert_deadline_kept(out.elapsed, 5, 2, 'a waiter that lost the race')
     end
     g.caller:call(RELEASE, {'race', granted[1].res.token})
@@ -833,7 +855,7 @@ function g.test_a_missing_space_ends_a_wait_at_once()
     g.rw:eval('require("dlm").free()')
     local _, elapsed = timed_error(g.caller, ACQUIRE,
                                    {'gapwait', TTL, {token = 'W', timeout = 5}},
-                                   'NOT_INITIALIZED', 5)
+                                   errors.NOT_INITIALIZED.type, errors.NOT_INITIALIZED.code)
     assert_at_once(elapsed, 'a waiter with no space behind it')
 
     g.rw:eval('require("dlm").init()')
@@ -855,10 +877,10 @@ function g.test_a_follower_waits_and_reports_the_same()
     local cn = fixture.connect(g.follower, CALLER, CALLER_PASSWORD)
     local _, elapsed = timed_error(cn, ACQUIRE,
                                    {'fwaiting', TTL, {token = 'W', timeout = 1}},
-                                   'IN_USE', 2)
+                                   errors.IN_USE.type, errors.IN_USE.code)
     assert_deadline_kept(elapsed, 1, 1, 'a waiter on the follower')
 
-    local err, write_elapsed = timed_error(
+    local err, write_elapsed = timed_core_error(
         cn, ACQUIRE, {'fwriting', TTL, {token = 'W', timeout = 1}},
         'ClientError', 7)
     assert_at_once(write_elapsed, 'a follower polling towards a write it may not make')
@@ -939,7 +961,8 @@ function gf.test_failover_keeps_the_lock_table()
     local cn2 = fixture.connect(gf.standby, CALLER, CALLER_PASSWORD)
     local row = cn2:call(ACQUIRE, {'carry', 3600, {token = 'T1'}})
     t.assert_equals(row.token, 'T1', 'the token still fences on the new leader')
-    fixture.call_error(cn2, ACQUIRE, {'carry', 3600, {token = 'T2'}}, 'IN_USE', 2)
+    fixture.call_error(cn2, ACQUIRE, {'carry', 3600, {token = 'T2'}},
+                       errors.IN_USE.type, errors.IN_USE.code)
     local res = cn2:call(ACQUIRE, {'fresh-after-failover', 3600})
     t.assert_equals(#res.token, 36, 'minting works on the new leader')
     t.assert(cn2:call(RELEASE, {'carry', 'T1'}) == nil)
@@ -980,8 +1003,8 @@ function gl.test_no_election_refuses_sync_writes()
     ]]), true, 'the space is declared sync even here')
 
     local cn = fixture.connect(solo, EXAMPLE_USER, EXAMPLE_PASSWORD)
-    local err = fixture.call_error(cn, ACQUIRE, {'lonely', TTL, {token = 'T1'}},
-                                   'ClientError', 227)
+    local err = fixture.call_core_error(cn, ACQUIRE, {'lonely', TTL, {token = 'T1'}},
+                                        'ClientError', 227)
     t.assert(err.message:find('synchronous transaction queue') ~= nil,
              ('the unclaimed-queue error is expected, got: %s')
              :format(err.message))

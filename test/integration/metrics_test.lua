@@ -9,6 +9,7 @@ local t = require('luatest')
 local fio = require('fio')
 
 local fixture = require('test.integration.cluster_fixture')
+local errors = require('dlm.errors')
 
 local g = t.group('dlm_metrics')
 local gc = t.group('dlm_metrics_cleared_registry')
@@ -239,8 +240,9 @@ function g.test_one_operation_sequence_moves_exactly_its_own_counters()
     t.assert_equals(taken.token, 'H')
     g.caller:call(ACQUIRE, {'mt-ledger', TTL, {token = 'H'}})
     fixture.call_error(g.caller, ACQUIRE, {'mt-ledger', TTL, {token = 'intruder'}},
-                       'IN_USE', 2)
-    fixture.call_error(g.caller, RELEASE, {'mt-ledger', 'wrong'}, 'STALE_TOKEN', 4)
+                       errors.IN_USE.type, errors.IN_USE.code)
+    fixture.call_error(g.caller, RELEASE, {'mt-ledger', 'wrong'},
+                       errors.STALE_TOKEN.type, errors.STALE_TOKEN.code)
     t.assert(g.caller:call(RELEASE, {'mt-ledger', 'H'}) == nil,
              'the holder releases the lock')
     local _, after = catalog_state(g.rw)
@@ -251,12 +253,12 @@ function g.test_one_operation_sequence_moves_exactly_its_own_counters()
         [RELEASED] = 1,
     }
     if g.labels then
-        moved['dlm_errors_total{type=IN_USE}'] = 1
-        moved['dlm_errors_total{type=STALE_TOKEN}'] = 1
+        moved[observation_key(ERRORS, {type = errors.IN_USE.type})] = 1
+        moved[observation_key(ERRORS, {type = errors.STALE_TOKEN.type})] = 1
     end
     assert_only_moved(before, after, moved)
     if not g.labels then
-        t.assert_equals(after['dlm_errors_total{type=IN_USE}'], nil,
+        t.assert_equals(after[observation_key(ERRORS, {type = errors.IN_USE.type})], nil,
                         'a refusal raises as usual and accounts nothing without the entry')
     end
     t.assert_equals(after[EXPIRED], nil, 'no collection pass ran, so no expired observation')
@@ -274,7 +276,8 @@ function g.test_a_wait_that_wins_bumps_the_grant_once()
 
     local _, after = catalog_state(g.rw)
     assert_only_moved(before, after, {[GRANTED] = 1})
-    t.assert_equals(delta_of(before, after, 'dlm_errors_total{type=IN_USE}'), 0,
+    t.assert_equals(delta_of(before, after,
+                             observation_key(ERRORS, {type = errors.IN_USE.type})), 0,
                     'the attempts a caller never saw are not conflicts')
 end
 

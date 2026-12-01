@@ -270,7 +270,7 @@ local dlm = require('dlm')
 local token = dlm.acquire('report-builder', 60).token
 dlm.release('report-builder', token)
 
--- Wait up to 10 seconds, then give up: IN_USE.
+-- Wait up to 10 seconds, then give up: DLM_IN_USE.
 local held = dlm.acquire('report-builder', 60,
                          {token = 'me', timeout = 10}).token
 ```
@@ -281,7 +281,7 @@ procedures run, so both entry points behave identically.
 `dlm.init()` and `dlm.free()` have no stored procedures behind them:
 they create and drop the lock space, and an application normally
 never calls them because the role does. `dlm.free()` leaves the two
-procedures registered and callable: they answer `NOT_INITIALIZED`
+procedures registered and callable: they answer `DLM_NOT_INITIALIZED`
 until the next `dlm.init()`.
 
 `dlm.iterate_expired` is for a collector that prunes the lock space
@@ -306,13 +306,13 @@ runs no DLM code of its own.
 | `timeout` | integer, seconds          | at least 0, no upper bound; how long a conflicting `acquire` waits   |
 
 Anything malformed — a wrong argument count, a wrong-typed `name`,
-`ttl`, `opts`, or `release` token — is refused with `ILLEGAL_PARAMS`
+`ttl`, `opts`, or `release` token — is refused with `DLM_ILLEGAL_PARAMS`
 before a lock is read or written. Over IPROTO a msgpack `NULL` is a
 value, not an absence: a `NULL` in an `acquire` options position, the
 options argument or any option value, is refused the same way, while
 a `NULL` `release` token is well formed input that can only end in
-`STALE_TOKEN` or `NOT_FOUND`. A `timeout` of `0` means one attempt,
-like no `timeout` at all.
+`DLM_STALE_TOKEN` or `DLM_NOT_FOUND`. A `timeout` of `0` means one
+attempt, like no `timeout` at all.
 
 `acquire` returns `{token = <string>}` for both entry points.
 `release` returns nothing over Lua and `NULL` over IPROTO; every
@@ -323,19 +323,19 @@ other outcome is an error.
 - A lock is held by an exact token string: pass your own token or let
   DLM mint a UUID, and the effective token is always returned.
 - Only the current token changes a lock: releasing with any other
-  token — `NULL` included — reports `STALE_TOKEN`.
+  token — `NULL` included — reports `DLM_STALE_TOKEN`.
 - Acquiring a lock with the token that already holds it extends the
   lease and returns the same token. That is how a lease is refreshed,
   and it makes a re-sent request with your own token idempotent. A
   generated token whose reply was lost cannot be retried: the lock
-  stays `IN_USE` for its holder until its lease expires.
-- A lock somebody else holds answers `IN_USE` at once unless the
+  stays `DLM_IN_USE` for its holder until its lease expires.
+- A lock somebody else holds answers `DLM_IN_USE` at once unless the
   `acquire` carries `opts.timeout`: the server then repeats the
   acquire decision in the request's own fiber, at most once every
   0.1 s, until the holder lets go, the lease expires (the takeover
   lands exactly at expiry), or the patience runs out. The wait is
   patience, not a lease: the ttl still counts from the moment the
-  wait wins. A wait that runs out reports the same `IN_USE` as an
+  wait wins. A wait that runs out reports the same `DLM_IN_USE` as an
   immediate conflict.
 - A wait queues nobody and promises no fairness: every attempt races
   against everyone else, a caller that did not ask to wait can
@@ -365,9 +365,9 @@ other outcome is an error.
   replication has made it: a lock the master just took may not be
   visible there yet. A waiting `acquire` on a follower polls that same
   copy: for a lock the copy shows held the wait runs to the caller's
-  own deadline and reports `IN_USE`; for a lock the copy shows free the
-  read-only core error comes at once. Nothing about a wait is routed or
-  kept by the service.
+  own deadline and reports `DLM_IN_USE`; for a lock the copy shows
+  free the core's own read-only refusal comes at once. Nothing about a
+  wait is routed or kept by the service.
 
 ### Access
 
@@ -396,24 +396,32 @@ state without any grant on the lock space.
 ### Module errors
 
 Every error DLM raises carries a `type` and a `code`, and both survive
-IPROTO. Classify by `type`. The codes are DLM's own tags rather than
-core error numbers; `ILLEGAL_PARAMS` is the one number taken from the
-core namespace under that name.
+IPROTO. Both halves are DLM's own and they stay put: the `type` is the
+kind's name under the `DLM_` prefix, and the `code` is `0x444C4D` —
+`DLM` in ASCII — plus the kind's position, so a number read from a log
+line, a metric label or a connector names its owner and lies outside the
+range the core's error registry has reached. Classify by `type`. From
+Lua, read the halves rather than restating them:
+`require('dlm.errors')` exposes each kind as a table carrying its
+`type` and `code`, and `errors.is(err, kind)` matches the whole pair.
 
-| `type`            | `code` | Raised when                                                |
-| ----------------- | ------ | ---------------------------------------------------------- |
-| `ILLEGAL_PARAMS`  | 1      | an argument breaks the constraints above                   |
-| `IN_USE`          | 2      | the lock is held by another token, at once or after a wait |
-| `NOT_FOUND`       | 3      | release of an absent or already expired lock               |
-| `STALE_TOKEN`     | 4      | the token is not the one that holds the lock               |
-| `NOT_INITIALIZED` | 5      | the lock space is missing                                  |
-| `READ_ONLY`       | 6      | `dlm.init()` or `dlm.free()` on a follower                 |
+| `type`                | `code`  | Raised when                                                |
+| --------------------- | ------- | ---------------------------------------------------------- |
+| `DLM_ILLEGAL_PARAMS`  | 4475982 | an argument breaks the constraints above                   |
+| `DLM_IN_USE`          | 4475983 | the lock is held by another token, at once or after a wait |
+| `DLM_NOT_FOUND`       | 4475984 | release of an absent or already expired lock               |
+| `DLM_STALE_TOKEN`     | 4475985 | the token is not the one that holds the lock               |
+| `DLM_NOT_INITIALIZED` | 4475986 | the lock space is missing                                  |
+| `DLM_READ_ONLY`       | 4475987 | `dlm.init()` or `dlm.free()` on a follower                 |
 
 ### Core errors
 
-Whatever the core itself decides - a missing grant, a write on a
-follower, a synchronous-transaction failure - reaches the caller as a
-core error, with the core's own `type` and `code`.
+Whatever the core itself decides — a missing grant, a write on a
+follower, a synchronous-transaction failure — reaches the caller as the
+core's own error, under the core's `type` and `code`: a CALL without the
+`execute` grant arrives as `AccessDeniedError`/42 and a write on a
+follower as `ClientError`/7. DLM never rewrites one, and none of the six
+kinds above classifies it.
 
 ### Metrics
 
@@ -430,7 +438,7 @@ DLM ships no exporter and no metrics API of its own.
 | `dlm_locks_refreshed_total` | counter | leases `dlm.acquire` extended with the token already holding them | 3.3.1 |
 | `dlm_locks_released_total` | counter | live rows `dlm.release` deleted | 3.3.1 |
 | `dlm_locks_expired_total` | counter | expired rows `dlm.iterate_expired` handed to the GC task | 3.3.1 |
-| `dlm_errors_total` | counter | errors DLM raised, labeled by `type` with the error kinds of the table above | 3.6.1 |
+| `dlm_errors_total` | counter | errors DLM raised, labeled by `type` with the `DLM_*` kinds of the table above | 3.6.1 |
 
 The five unlabeled entries need only the metrics module Tarantool
 bundles, so they are live at DLM's 3.3.1 floor; DLM never installs

@@ -8,6 +8,7 @@
 local t = require('luatest')
 
 local fixture = require('test.integration.cluster_fixture')
+local errors = require('dlm.errors')
 
 local g = t.group('dlm_replicaset')
 local gf = t.group('dlm_replicaset_failover')
@@ -131,7 +132,7 @@ function g.test_lock_state_is_replicated_and_locked_to_one_writer()
     local taken = g.caller:call(ACQUIRE, {'rs-replicated', TTL, {token = 'H'}})
     t.assert_equals(taken.token, 'H')
     fixture.call_error(g.caller, ACQUIRE, {'rs-replicated', TTL, {token = 'intruder'}},
-                       'IN_USE', 2)
+                       errors.IN_USE.type, errors.IN_USE.code)
 
     for _, srv in ipairs(g.followers) do
         fixture.wait_until(function()
@@ -162,33 +163,37 @@ function g.test_a_follower_answers_reads_and_refuses_writes()
     g.caller:call(ACQUIRE, {'rs-held', TTL, {token = 'H'}})
 
     local cn = fixture.connect(follower, CALLER, CALLER_PASSWORD)
-    fixture.call_error(cn, ACQUIRE, {'rs-held', TTL, {token = 'intruder'}}, 'IN_USE', 2)
+    fixture.call_error(cn, ACQUIRE, {'rs-held', TTL, {token = 'intruder'}},
+                       errors.IN_USE.type, errors.IN_USE.code)
 
     local out = fixture.timed_call(cn, ACQUIRE, {'rs-held', TTL, {token = 'W', timeout = 2}})
     t.assert(not out.ok, 'a waiting acquire of a held lock must not be granted on a follower')
-    fixture.assert_wire_error(out.res, 'IN_USE', 2)
+    fixture.assert_wire_error(out.res, errors.IN_USE.type, errors.IN_USE.code)
     t.assert(out.elapsed >= 2 and out.elapsed <= 4,
              ('the wait runs to the caller deadline on the replica copy, waited %.3f s')
                  :format(out.elapsed))
 
-    fixture.call_error(cn, RELEASE, {'rs-held', 'intruder'}, 'STALE_TOKEN', 4)
+    fixture.call_error(cn, RELEASE, {'rs-held', 'intruder'},
+                       errors.STALE_TOKEN.type, errors.STALE_TOKEN.code)
 
-    local err = fixture.call_error(cn, RELEASE, {'rs-held', 'H'}, 'ClientError', 7)
+    local err = fixture.call_core_error(cn, RELEASE, {'rs-held', 'H'}, 'ClientError', 7)
     t.assert(err.message:find('read%-only instance') ~= nil,
              ('the core read-only error is expected, got: %s'):format(err.message))
 
     out = fixture.timed_call(cn, ACQUIRE, {'rs-free', TTL, {token = 'W', timeout = 3}})
     t.assert(not out.ok, 'a waiting acquire of a free name must not be granted on a follower')
-    fixture.assert_wire_error(out.res, 'ClientError', 7)
+    fixture.assert_core_error(out.res, 'ClientError', 7)
     t.assert(out.elapsed < 1,
              ('patience never turns a follower write into a wait, waited %.3f s')
                  :format(out.elapsed))
 
-    fixture.call_error(cn, RELEASE, {'rs-absent', 'H'}, 'NOT_FOUND', 3)
+    fixture.call_error(cn, RELEASE, {'rs-absent', 'H'}, errors.NOT_FOUND.type, errors.NOT_FOUND.code)
     cn:close()
 
-    fixture.call_error(g.caller, ACQUIRE, {'rs-held', TTL, {token = 'intruder'}}, 'IN_USE', 2)
-    fixture.call_error(g.caller, RELEASE, {'rs-held', 'intruder'}, 'STALE_TOKEN', 4)
+    fixture.call_error(g.caller, ACQUIRE, {'rs-held', TTL, {token = 'intruder'}},
+                       errors.IN_USE.type, errors.IN_USE.code)
+    fixture.call_error(g.caller, RELEASE, {'rs-held', 'intruder'},
+                       errors.STALE_TOKEN.type, errors.STALE_TOKEN.code)
     t.assert(g.caller:call(RELEASE, {'rs-held', 'H'}) == nil,
              'the master still answers its holder')
     t.assert_equals(g.rw:eval('return box.space.dlm_locks:len()'), 0,
@@ -254,7 +259,8 @@ function gf.test_losing_one_of_three_moves_the_writer()
     local refreshed = cn2:call(ACQUIRE, {'rs-carry', 3600, {token = 'PT'}})
     t.assert_equals(refreshed.token, 'PT',
                     'the pre-crash token still fences the carried lock on the new master')
-    fixture.call_error(cn2, ACQUIRE, {'rs-carry', 3600, {token = 'intruder'}}, 'IN_USE', 2)
+    fixture.call_error(cn2, ACQUIRE, {'rs-carry', 3600, {token = 'intruder'}},
+                       errors.IN_USE.type, errors.IN_USE.code)
     local fresh = cn2:call(ACQUIRE, {'rs-after-failover', TTL})
     t.assert_equals(#fresh.token, 36,
                     'a fresh is_sync write completes on the promoted instance with two of three alive')
@@ -269,12 +275,13 @@ function gf.test_losing_one_of_three_moves_the_writer()
     end, 'the last instance to lose its leadership', PROMOTION_TIMEOUT)
 
     local cn3 = fixture.connect(last, CALLER, CALLER_PASSWORD)
-    local err = fixture.call_error(cn3, ACQUIRE, {'rs-quorum-lost', TTL, {token = 'T'}},
-                                   'ClientError', 7)
+    local err = fixture.call_core_error(cn3, ACQUIRE, {'rs-quorum-lost', TTL, {token = 'T'}},
+                                        'ClientError', 7)
     t.assert(err.message:find('read%-only instance') ~= nil,
              ('below a majority a write must die on the read-only error, got: %s')
                  :format(err.message))
-    fixture.call_error(cn3, ACQUIRE, {'rs-carry', TTL, {token = 'intruder'}}, 'IN_USE', 2)
-    fixture.call_error(cn3, RELEASE, {'rs-absent', 'H'}, 'NOT_FOUND', 3)
+    fixture.call_error(cn3, ACQUIRE, {'rs-carry', TTL, {token = 'intruder'}},
+                       errors.IN_USE.type, errors.IN_USE.code)
+    fixture.call_error(cn3, RELEASE, {'rs-absent', 'H'}, errors.NOT_FOUND.type, errors.NOT_FOUND.code)
     cn3:close()
 end
