@@ -230,10 +230,10 @@ released through the other.
 
 The role registers exactly two stored procedures:
 
-| Procedure     | Arguments                                                      | Result               |
-| ------------- | -------------------------------------------------------------- | -------------------- |
-| `dlm.acquire` | `name` string, `ttl` integer, `opts` map or none               | `{token = <string>}` |
-| `dlm.release` | `name` string, `token` string or `nil` / `NULL`                | `NULL`               |
+| Procedure     | What it does                                                                   | Arguments                                        | Result               |
+| ------------- | ------------------------------------------------------------------------------ | ------------------------------------------------ | -------------------- |
+| `dlm.acquire` | takes the named lock for `ttl` seconds and answers the token that now holds it | `name` string, `ttl` integer, `opts` map or none | `{token = <string>}` |
+| `dlm.release` | deletes the lock when the token matches the one that holds it                  | `name` string, `token` string or `nil` / `NULL`  | `NULL`               |
 
 ```lua
 local net_box = require('net.box')
@@ -255,43 +255,52 @@ the lock space itself.
 
 ### As a Lua module
 
-| Function                              | Result                                                              |
-| ------------------------------------- | ------------------------------------------------------------------- |
-| `dlm.acquire(name, ttl[, opts])`      | `{token = <string>}`                                                |
-| `dlm.release(name, token)`            | nothing                                                             |
-| `dlm.init()`                          | nothing                                                             |
-| `dlm.free()`                          | nothing                                                             |
-| `dlm.iterate_expired(task or space)`  | iterator over the rows expired before the pass began                |
-| `dlm._VERSION`                        | module version, a semver string                                     |
+| Function                             | What it does                                                                                                          | Result                                               |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `dlm.acquire(name, ttl[, opts])`     | takes the named lock for `ttl` seconds, refreshes a lease the carried token holds, refuses a lock another token holds | `{token = <string>}`                                 |
+| `dlm.release(name, token)`           | deletes the lock when `token` is the one holding it                                                                   | nothing                                              |
+| `dlm.init()`                         | creates the lock space; the DLM role calls it, an application normally does not                                       | nothing                                              |
+| `dlm.free()`                         | drops the lock space and every lease in it                                                                            | nothing                                              |
+| `dlm.iterate_expired(task or space)` | hands a GC task an iterator over the expired leases, cut at the first live one; the DLM role installs it for GC tasks | iterator over the rows expired before the pass began |
+| `dlm._VERSION`                       | the module version                                                                                                    | a semver string                                      |
 
 ```lua
 local dlm = require('dlm')
 
-local token = dlm.acquire('report-builder', 60).token
-dlm.release('report-builder', token)
+-- Take the lock: the answer carries the token that holds it.
+local taken = dlm.acquire('report-builder', 60)
 
--- Wait up to 10 seconds, then give up: DLM_IN_USE.
+-- Re-acquire with the held token: the lease is refreshed.
+dlm.acquire('report-builder', 60, {token = taken.token})
+
+dlm.release('report-builder', taken.token)
+
+-- Wait up to 10 seconds for a lock somebody else may hold.
 local held = dlm.acquire('report-builder', 60,
-                         {token = 'me', timeout = 10}).token
+                         {token = 'me', timeout = 10})
+dlm.release('report-builder', held.token)
+
+-- The DLM role calls init() as its config-apply pass; this pair is
+-- the manual case: free() drops the lock space and every lease in
+-- it, init() restores the lock calls.
+dlm.free()
+dlm.init()
 ```
 
 `dlm.acquire` and `dlm.release` are the same functions the two stored
-procedures run, so both entry points behave identically.
+procedures run, so both entry points behave identically. Arguments
+and Lock semantics below state the rules every answer follows.
 
-`dlm.init()` and `dlm.free()` have no stored procedures behind them:
-they create and drop the lock space, and an application normally
-never calls them because the role does. `dlm.free()` leaves the two
-procedures registered and callable: they answer `DLM_NOT_INITIALIZED`
-until the next `dlm.init()`.
-
-`dlm.iterate_expired` is for a collector that prunes the lock space
-from outside DLM, expirationd's role above all: it hands back an
-iterator over the rows that were already expired when the pass began,
-cut at the first lease alive at that instant. Requiring `dlm` sets no
-global, so the DLM role installs this entry under its own dotted name
-as a process global in its config-apply pass, on every instance of
-the group; a collector names that single string in its task config and
-runs no DLM code of its own.
+The DLM role owns the module's lifecycle: it calls `dlm.init()` on
+the read-write master as its config-apply pass, and a follower defers
+the job until an election promotes it. An application calls
+`dlm.init()` by hand only to restore the space after a `dlm.free()`
+or to use the Lua API on an instance that runs no role. `dlm.free()`
+ends every lease it holds and tells no holder: lock calls answer
+`DLM_NOT_INITIALIZED` until `dlm.init()` runs again. Removing DLM
+from a cluster is taking the role out of every instance's `roles:`,
+then `dlm.free()` plus `box.schema.func.drop('dlm.acquire')` and
+`box.schema.func.drop('dlm.release')` on the read-write master.
 
 ## API
 

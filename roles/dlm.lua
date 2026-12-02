@@ -34,7 +34,7 @@ local FUNCTIONS = {
 -- flat, because a global `dlm` table would put in the instance a
 -- namespace the library surface refuses. apply() calls it before its
 -- read-only check: a follower runs task passes too.
-function role.install_gc_hook()
+local function install_gc_hook()
     _G['dlm.iterate_expired'] = core.iterate_expired
 end
 
@@ -111,8 +111,7 @@ end
 
 -- watcher_rule answers one question about a box.status delivery: must
 -- it run a registration pass? It reads only the watcher history, so no
--- box state is involved. It sits on the role table rather than as a
--- local so that the unit suite can drive it; the core never calls it.
+-- box state is involved.
 --
 -- The history, not just the current status, is what makes the answer
 -- correct. The core delivers the current status to a role watcher
@@ -126,7 +125,7 @@ end
 --     read-write after a read-only delivery;
 --   * any other read-write delivery does nothing, so a hole punched in
 --     the surface while the instance stays read-write stays open.
-function role.watcher_rule(history, is_ro)
+local function watcher_rule(history, is_ro)
     if is_ro ~= false then
         return false
     end
@@ -143,7 +142,7 @@ end
 -- pass that fails is deferred the same way, so the job waits for a
 -- read-write delivery rather than for a retry nobody asked for.
 function role.apply(_)
-    role.install_gc_hook()
+    install_gc_hook()
     metrics.register()
     if box.info.ro then
         deferred = true
@@ -171,7 +170,7 @@ function role.on_event(_, key, value)
     local history = {last_ro = last_ro, registered = registered,
                      deferred = deferred}
     last_ro = is_ro
-    if not role.watcher_rule(history, is_ro) then
+    if not watcher_rule(history, is_ro) then
         return
     end
     if box.info.ro or box.info.status ~= 'running' then

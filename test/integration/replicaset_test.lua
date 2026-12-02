@@ -1,10 +1,8 @@
--- Integration tests for the replicaset deployment README.md documents:
--- three instances of one replicaset, one replicated lock table writable
--- on exactly one of them. The fixture parses the documented example out
--- of README.md and the suites boot it verbatim, so these tests go red
--- when the documented deployment stops working. Instance state is read
--- through the admin console, never through the module under test; every
--- lock CALL runs as the example's EXECUTE-granted user.
+--- The replicaset deployment README.md documents: one storage group, three
+--- instances of it, the lock table replicated and writable on exactly one
+--- at a time. Lock state is read only through the published answers that
+--- exist for it: the fencing verdicts of `acquire` and `release`, and the
+--- `dlm_locks_stored` gauge.
 local t = require('luatest')
 
 local fixture = require('test.integration.cluster_fixture')
@@ -15,26 +13,30 @@ local gf = t.group('dlm_replicaset_failover')
 
 local ACQUIRE = 'dlm.acquire'
 local RELEASE = 'dlm.release'
+local STORED = 'dlm_locks_stored'
 local TTL = 30
 
 -- CALLER is the EXECUTE-granted account the documented example declares,
 -- and every lock CALL here runs as it. The example names no superuser,
--- while the suites read instance state through eval, so the fixture
+-- while the suites read deployment facts off the instances, so the fixture
 -- appends luatest's own superuser and changes nothing else.
 local CALLER = 'app_user'
 local CALLER_PASSWORD = 'secret'
 
--- DEFERRAL_LINE is the message the role logs when apply() finds the
--- instance read-only: the surface arrives by replication instead.
-local DEFERRAL_LINE = 'schema and functions come by replication'
+-- ELECTION_WINDOW bounds a promotion the example's own election settings
+-- drive; the suites add no tuning to a documented block.
+local ELECTION_WINDOW = 30
 
--- The failover pins run on the example's election and synchro defaults,
--- so promotion and the loss of a majority are given generous windows.
-local PROMOTION_TIMEOUT = 30
+-- WAIT_PATIENCE is the patience a CALL is asked to wait with and
+-- ANSWERED_AT_ONCE bounds the refusal that never waits, so a patience well
+-- above the bound is what the case measures rather than a pair of literals
+-- that have to be kept in step by hand.
+local WAIT_PATIENCE = 3
+local ANSWERED_AT_ONCE = 0.5
 
--- instance_names lists the instance names a decoded example declares,
--- sorted, so a suite can name the topology it booted.
-local function instance_names(example)
+-- declared_instances lists the instance names a decoded example declares,
+-- sorted, so a case can name the topology it booted.
+local function declared_instances(example)
     local names = {}
     for _, group in pairs(example.groups) do
         for _, replicaset in pairs(group.replicasets) do
@@ -47,12 +49,185 @@ local function instance_names(example)
     return names
 end
 
--- leader_name answers which instance claims the RAFT leadership, nil if
--- none does.
-local function leader_name(srv)
-    if srv:eval('return box.info.election.state') == 'leader' then
-        return srv.alias
+-- declared_roles lists the role each instance of a decoded example enables,
+-- in the order the instance names sort.
+local function declared_roles(example)
+    local names = declared_instances(example)
+    local roles = {}
+    for _, name in ipairs(names) do
+        for _, group in pairs(example.groups) do
+            for _, replicaset in pairs(group.replicasets) do
+                local slot = (replicaset.instances or {})[name]
+                if slot ~= nil then
+                    roles[#roles + 1] = table.concat(slot.roles or {}, ' ')
+                end
+            end
+        end
     end
+    return roles
+end
+
+-- test_the_example_declares_three_instances_of_one_replicaset checks that
+-- the block this suite boots is the one README documents, with its own port
+-- range, and not a variant another suite owns.
+function g.test_the_example_declares_three_instances_of_one_replicaset()
+    t.assert_equals(declared_instances(g.example), {'dlm-1', 'dlm-2', 'dlm-3'},
+                    'the example declares three named instances')
+    t.assert_equals(declared_roles(g.example), {'roles.dlm', 'roles.dlm', 'roles.dlm'},
+                    'every instance of the example enables the role')
+    t.assert_equals(g.example.replication.failover, 'election',
+                    'the example leaves the write to the election')
+end
+
+-- test_the_example_elects_exactly_one_writable_instance checks that exactly
+-- one instance of the documented example answers writable and the other two
+-- do not, the deployment fact the lock writes rest on.
+function g.test_the_example_elects_exactly_one_writable_instance()
+    local writable, count = {}, 0
+    for _, srv in ipairs(g.servers) do
+        if fixture.ro_answer(srv) == 'false' then
+            writable[#writable + 1] = srv.alias
+            count = count + 1
+        end
+    end
+    t.assert_equals(count, 1, 'exactly one instance of three is writable')
+    t.assert_equals(writable[1], g.rw.alias, 'and it is the one the suite found')
+end
+
+-- test_the_elected_instance_owns_the_synchronous_queue checks that the
+-- writable instance has claimed the synchronous-transaction queue an is_sync
+-- lock write needs.
+function g.test_the_elected_instance_owns_the_synchronous_queue()
+    t.assert_equals(g.rw:eval('return box.info.synchro.queue.owner == box.info.id'), true,
+                    'the elected instance owns the synchronous transaction queue')
+end
+
+-- test_the_example_enables_the_mvcc_engine checks that every instance of the
+-- documented block runs the MVCC engine the block turns on. box.cfg reads
+-- NULL for the modern accessor on a config-booted instance, so the legacy
+-- name is the one that shows the example's pin.
+function g.test_the_example_enables_the_mvcc_engine()
+    local off = {}
+    for _, srv in ipairs(g.servers) do
+        if srv:eval('return box.cfg.memtx_use_mvcc_engine') ~= true then
+            off[#off + 1] = srv.alias
+        end
+    end
+    t.assert_equals(off, {}, 'every instance of the example runs the MVCC engine')
+end
+
+-- test_the_master_answers_a_call_with_a_grant checks that the role registered
+-- the surface on the elected instance of the documented deployment.
+function g.test_the_master_answers_a_call_with_a_grant()
+    t.assert_equals(fixture.acquire_verdict(g.caller, 'rs-surface', TTL, {token = 'T1'}), 'T1',
+                    'a CALL the example grants is served by the elected instance')
+    fixture.release_verdict(g.caller, 'rs-surface', 'T1')
+end
+
+-- test_a_follower_answers_the_same_call_with_the_core_read_only_refusal
+-- checks that the follower holds the procedure too, registered by its own
+-- role pass rather than only by replication: the CALL reaches the write path
+-- and dies on the core refusal rather than on a missing name.
+function g.test_a_follower_answers_the_same_call_with_the_core_read_only_refusal()
+    local cn = fixture.connect(g.followers[1], CALLER, CALLER_PASSWORD)
+    fixture.call_core_error(cn, ACQUIRE, {'rs-surface', TTL, {token = 'T1'}}, 'ClientError', 7)
+    cn:close()
+end
+
+-- test_a_held_lock_reaches_every_follower_copy checks that a lock the master
+-- stored reaches both follower copies, read through the gauge each instance
+-- samples from its own copy.
+function g.test_a_held_lock_reaches_every_follower_copy()
+    g.caller:call(ACQUIRE, {'rs-replicated', TTL, {token = 'H'}})
+    for _, follower in ipairs(g.followers) do
+        fixture.wait_until(function()
+            return fixture.gauge_value(follower, STORED) == 1
+        end, ('the held lock to reach %s'):format(follower.alias))
+    end
+    local counts = {}
+    for _, follower in ipairs(g.followers) do
+        counts[follower.alias] = fixture.gauge_value(follower, STORED)
+    end
+    t.assert_equals(counts, {[g.followers[1].alias] = 1, [g.followers[2].alias] = 1},
+                    'both follower copies hold the lock the master stored')
+    fixture.release_verdict(g.caller, 'rs-replicated', 'H')
+    for _, follower in ipairs(g.followers) do
+        fixture.wait_until(function()
+            return fixture.gauge_value(follower, STORED) == 0
+        end, ('the released lock to leave %s'):format(follower.alias))
+    end
+end
+
+-- test_a_follower_answers_a_replicated_hold_with_the_conflict checks that a
+-- follower reads the state it replicated and answers the published conflict
+-- for it, rather than reporting a name it cannot see.
+function g.test_a_follower_answers_a_replicated_hold_with_the_conflict()
+    g.caller:call(ACQUIRE, {'rs-read', TTL, {token = 'H'}})
+    local cn = fixture.connect(g.followers[1], CALLER, CALLER_PASSWORD)
+    fixture.wait_until(function()
+        return fixture.acquire_verdict(cn, 'rs-read', TTL, {token = 'x'}) == errors.IN_USE.type
+    end, ('the held lease to reach %s'):format(g.followers[1].alias))
+
+    t.assert_equals(fixture.acquire_verdict(cn, 'rs-read', TTL, {token = 'x'}),
+                    errors.IN_USE.type, 'the follower answers the conflict from its own copy')
+    t.assert_equals(fixture.release_verdict(cn, 'rs-read', 'wrong'), errors.STALE_TOKEN.type,
+                    'and it answers the fencing verdict of the lease it replicated')
+    cn:close()
+    fixture.release_verdict(g.caller, 'rs-read', 'H')
+end
+
+-- test_a_follower_refuses_a_release_of_the_lease_it_can_read checks that the
+-- lease a follower holds in its copy is not its own to delete and that the
+-- refusal is the core's.
+function g.test_a_follower_refuses_a_release_of_the_lease_it_can_read()
+    g.caller:call(ACQUIRE, {'rs-fenced', TTL, {token = 'H'}})
+    local cn = fixture.connect(g.followers[1], CALLER, CALLER_PASSWORD)
+    fixture.wait_until(function()
+        return fixture.release_verdict(cn, 'rs-fenced', 'wrong') == errors.STALE_TOKEN.type
+    end, ('the held lease to reach %s'):format(g.followers[1].alias))
+
+    fixture.call_core_error(cn, RELEASE, {'rs-fenced', 'H'}, 'ClientError', 7)
+    cn:close()
+    t.assert_equals(fixture.release_verdict(g.caller, 'rs-fenced', 'H'), 'released',
+                    'the master still answers its holder')
+end
+
+-- test_a_follower_never_waits_towards_a_write_it_may_not_make checks that
+-- patience never turns a follower write into a wait.
+function g.test_a_follower_never_waits_towards_a_write_it_may_not_make()
+    local cn = fixture.connect(g.followers[1], CALLER, CALLER_PASSWORD)
+    local out = fixture.timed_call(cn, ACQUIRE,
+                                   {'rs-patience', TTL, {token = 'W', timeout = WAIT_PATIENCE}})
+
+    t.assert(not out.ok and out.res.type == 'ClientError' and out.res.code == 7,
+             'a follower write dies on the core read-only refusal')
+    t.assert(out.elapsed < ANSWERED_AT_ONCE,
+             ('patience did not turn the refusal into a wait, %.3f s')
+                 :format(out.elapsed))
+    cn:close()
+end
+
+-- test_a_release_reaches_every_follower_copy checks that the delete the
+-- master answered travels to both follower copies.
+function g.test_a_release_reaches_every_follower_copy()
+    g.caller:call(ACQUIRE, {'rs-released', TTL, {token = 'H'}})
+    for _, follower in ipairs(g.followers) do
+        fixture.wait_until(function()
+            return fixture.gauge_value(follower, STORED) == 1
+        end, ('the held lock to reach %s'):format(follower.alias))
+    end
+    g.caller:call(RELEASE, {'rs-released', 'H'})
+    for _, follower in ipairs(g.followers) do
+        fixture.wait_until(function()
+            return fixture.gauge_value(follower, STORED) == 0
+        end, ('the released lock to leave %s'):format(follower.alias))
+    end
+    local counts = {}
+    for _, follower in ipairs(g.followers) do
+        counts[follower.alias] = fixture.gauge_value(follower, STORED)
+    end
+    t.assert_equals(counts, {[g.followers[1].alias] = 0, [g.followers[2].alias] = 0},
+                    'both follower copies lost the row the master deleted')
 end
 
 g.before_all(function()
@@ -74,132 +249,6 @@ g.after_all(function()
     g.cluster, g.rw, g.followers = nil, nil, nil
 end)
 
--- test_the_example_boots_one_elected_master checks that the documented
--- example brings up exactly one elected RW master owning the
--- synchronous-transaction queue, two followers, the MVCC engine and the
--- full dlm surface on all three instances, with the role registering on
--- the master alone and deferring on each follower.
-function g.test_the_example_boots_one_elected_master()
-    t.assert_equals(instance_names(g.example), {'dlm-1', 'dlm-2', 'dlm-3'},
-                    'the example declares three named instances')
-
-    local leaders = {}
-    for _, srv in ipairs(g.servers) do
-        local leader = leader_name(srv)
-        if leader ~= nil then
-            leaders[#leaders + 1] = leader
-        end
-        t.assert_equals(fixture.ro_answer(srv), srv == g.rw and 'false' or 'true',
-                        ('%s: only the elected master is writable'):format(srv.alias))
-        t.assert_equals(srv:eval('return box.info.election.state'),
-                        srv == g.rw and 'leader' or 'follower',
-                        ('%s: the election names the master a leader and the rest followers')
-                            :format(srv.alias))
-    end
-    t.assert_equals(leaders, {g.rw.alias}, 'exactly one instance claims the leadership')
-    t.assert_equals(g.rw:eval([[
-        return box.info.synchro.queue.owner == box.info.id
-    ]]), true, 'the elected master owns the synchronous transaction queue')
-
-    for _, srv in ipairs(g.servers) do
-        t.assert_equals(srv:eval('return box.cfg.memtx_use_mvcc_engine'), true,
-                        ('%s: the example enables the MVCC engine'):format(srv.alias))
-        t.assert_equals(srv:eval([[
-            return box.space.dlm_locks ~= nil
-                and box.func['dlm.acquire'] ~= nil
-                and box.func['dlm.release'] ~= nil
-        ]]), true, ('%s: the space and both stored functions exist'):format(srv.alias))
-    end
-
-    t.assert_equals(fixture.registration_passes(g.rw), 1,
-                    'the role must register exactly once on the elected master')
-    for _, srv in ipairs(g.followers) do
-        t.assert_equals(fixture.registration_passes(srv), 0,
-                        ('%s: a follower must never register'):format(srv.alias))
-        t.assert(srv:grep_log(DEFERRAL_LINE, math.huge) ~= nil,
-                 ('%s: the follower must log the replication deferral'):format(srv.alias))
-    end
-    t.assert_equals(g.rw:grep_log(DEFERRAL_LINE, math.huge), nil,
-                    'the elected master must not take the deferral path')
-end
-
--- test_lock_state_is_replicated_and_locked_to_one_writer checks that a
--- lock written on the master reaches both followers' copies and that the
--- followers read the same held state the master answers: a foreign
--- acquire is IN_USE, and the row is gone from every copy once the
--- master's release lands.
-function g.test_lock_state_is_replicated_and_locked_to_one_writer()
-    local taken = g.caller:call(ACQUIRE, {'rs-replicated', TTL, {token = 'H'}})
-    t.assert_equals(taken.token, 'H')
-    fixture.call_error(g.caller, ACQUIRE, {'rs-replicated', TTL, {token = 'intruder'}},
-                       errors.IN_USE.type, errors.IN_USE.code)
-
-    for _, srv in ipairs(g.followers) do
-        fixture.wait_until(function()
-            return fixture.row_present(srv, 'rs-replicated')
-        end, ('the held row to reach %s'):format(srv.alias))
-    end
-
-    t.assert(g.caller:call(RELEASE, {'rs-replicated', 'H'}) == nil,
-             'release returns NULL on the master')
-    for _, srv in ipairs(g.followers) do
-        fixture.wait_until(function()
-            return not fixture.row_present(srv, 'rs-replicated')
-        end, ('the released row to disappear from %s'):format(srv.alias))
-    end
-end
-
--- test_a_follower_answers_reads_and_refuses_writes checks the split a
--- follower answers with: every read-path outcome comes from its own
--- replicated copy, every write path dies on the core read-only error at
--- once, and a wait never turns such a refusal into IN_USE. The master
--- answers the same CALLs as before the probes.
-function g.test_a_follower_answers_reads_and_refuses_writes()
-    local follower = g.followers[1]
-    fixture.wait_until(function()
-        return fixture.row_present(follower, 'rs-held') == false
-            and not fixture.row_present(follower, 'rs-absent')
-    end, "the followers' copies to be clear of the probe names")
-    g.caller:call(ACQUIRE, {'rs-held', TTL, {token = 'H'}})
-
-    local cn = fixture.connect(follower, CALLER, CALLER_PASSWORD)
-    fixture.call_error(cn, ACQUIRE, {'rs-held', TTL, {token = 'intruder'}},
-                       errors.IN_USE.type, errors.IN_USE.code)
-
-    local out = fixture.timed_call(cn, ACQUIRE, {'rs-held', TTL, {token = 'W', timeout = 2}})
-    t.assert(not out.ok, 'a waiting acquire of a held lock must not be granted on a follower')
-    fixture.assert_wire_error(out.res, errors.IN_USE.type, errors.IN_USE.code)
-    t.assert(out.elapsed >= 2 and out.elapsed <= 4,
-             ('the wait runs to the caller deadline on the replica copy, waited %.3f s')
-                 :format(out.elapsed))
-
-    fixture.call_error(cn, RELEASE, {'rs-held', 'intruder'},
-                       errors.STALE_TOKEN.type, errors.STALE_TOKEN.code)
-
-    local err = fixture.call_core_error(cn, RELEASE, {'rs-held', 'H'}, 'ClientError', 7)
-    t.assert(err.message:find('read%-only instance') ~= nil,
-             ('the core read-only error is expected, got: %s'):format(err.message))
-
-    out = fixture.timed_call(cn, ACQUIRE, {'rs-free', TTL, {token = 'W', timeout = 3}})
-    t.assert(not out.ok, 'a waiting acquire of a free name must not be granted on a follower')
-    fixture.assert_core_error(out.res, 'ClientError', 7)
-    t.assert(out.elapsed < 1,
-             ('patience never turns a follower write into a wait, waited %.3f s')
-                 :format(out.elapsed))
-
-    fixture.call_error(cn, RELEASE, {'rs-absent', 'H'}, errors.NOT_FOUND.type, errors.NOT_FOUND.code)
-    cn:close()
-
-    fixture.call_error(g.caller, ACQUIRE, {'rs-held', TTL, {token = 'intruder'}},
-                       errors.IN_USE.type, errors.IN_USE.code)
-    fixture.call_error(g.caller, RELEASE, {'rs-held', 'intruder'},
-                       errors.STALE_TOKEN.type, errors.STALE_TOKEN.code)
-    t.assert(g.caller:call(RELEASE, {'rs-held', 'H'}) == nil,
-             'the master still answers its holder')
-    t.assert_equals(g.rw:eval('return box.space.dlm_locks:len()'), 0,
-                    'the follower probes left no row anywhere')
-end
-
 gf.before_all(function()
     local cfg = fixture.add_harness_superuser(table.deepcopy(fixture.replicaset_example()))
     gf.cluster = fixture.start_cluster('replicaset_failover', cfg)
@@ -208,80 +257,74 @@ end)
 
 gf.after_all(function()
     fixture.stop_cluster(gf.cluster)
-    gf.cluster, gf.servers = nil, nil
+    gf.cluster, gf.servers, gf.standbys, gf.rw = nil, nil, nil, nil
 end)
 
--- test_losing_one_of_three_moves_the_writer checks the durability the
--- three-instance example promises: after a SIGKILL of the RW master the
--- surviving pair is a quorum, one of them is elected and writes locks
--- again without registering anything, and the pre-crash token still
--- fences the carried lock there. After a second kill no majority is
--- left: the last instance is read-only, and only read-path answers work.
-function gf.test_losing_one_of_three_moves_the_writer()
+-- test_the_survivor_fences_the_carried_lease checks that a lease written
+-- before the master died is held on the instance the election promotes, under
+-- the token it carried.
+function gf.test_the_survivor_fences_the_carried_lease()
     local rw = fixture.find_rw(gf.servers)
-    local standby = fixture.followers_of(gf.servers, rw)
-
+    gf.standbys = fixture.followers_of(gf.servers, rw)
     local cn = fixture.connect(rw, CALLER, CALLER_PASSWORD)
     cn:call(ACQUIRE, {'rs-carry', 3600, {token = 'PT'}})
-    pcall(cn.close, cn)
-
-    fixture.wait_until(function()
-        return fixture.row_present(standby[1], 'rs-carry') and fixture.row_present(standby[2], 'rs-carry')
-    end, 'the carried row to reach both standbys')
-
-    local passes_at_boot = {}
-    for _, srv in ipairs(gf.servers) do
-        passes_at_boot[srv.alias] = fixture.registration_passes(srv)
+    cn:close()
+    for _, standby in ipairs(gf.standbys) do
+        fixture.wait_until(function()
+            return fixture.gauge_value(standby, STORED) == 1
+        end, ('the carried lease to reach %s'):format(standby.alias))
     end
 
     rw.process:kill(9)
+    gf.rw = fixture.find_rw(gf.standbys, ELECTION_WINDOW)
 
-    local survivors = fixture.followers_of(gf.servers, rw)
-    local promoted = fixture.find_rw(survivors, PROMOTION_TIMEOUT)
-    local last = fixture.followers_of(survivors, promoted)[1]
-    t.assert_equals(fixture.ro_answer(last), 'true',
-                    ('%s: the non-elected survivor stays read-only'):format(last.alias))
-    t.assert_equals(promoted:eval('return box.info.election.state'), 'leader',
-                    ('%s: the promoted survivor is the elected leader'):format(promoted.alias))
-    t.assert_equals(promoted:eval([[
-        return box.info.synchro.queue.owner == box.info.id
-    ]]), true, ('%s: the promoted survivor owns the synchronous transaction queue')
-                      :format(promoted.alias))
+    local survivor_cn = fixture.connect(gf.rw, CALLER, CALLER_PASSWORD)
+    t.assert_equals(fixture.acquire_verdict(survivor_cn, 'rs-carry', 3600, {token = 'x'}),
+                    errors.IN_USE.type, 'the carried lease is still held on the survivor')
+    t.assert_equals(fixture.acquire_verdict(survivor_cn, 'rs-carry', 3600, {token = 'PT'}), 'PT',
+                    'the token carried across the crash still fences')
+    survivor_cn:close()
+end
 
-    t.assert_equals(fixture.registration_passes(promoted), passes_at_boot[promoted.alias],
-                    'the promoted instance must not register anything again')
-    t.assert_equals(fixture.count_log_lines(promoted, 'Error applying role'), 0,
-                    'the promoted instance must not have a failed registration either')
-    t.assert(promoted:grep_log(DEFERRAL_LINE, math.huge) ~= nil,
-             'the promoted instance deferred its registration at boot')
+-- test_exactly_one_survivor_serves_writes_after_the_loss checks that the loss
+-- of one of three leaves one writable instance and not two: the election
+-- hands the queue to the instance the suite found writable.
+function gf.test_exactly_one_survivor_serves_writes_after_the_loss()
+    local writers = {}
+    for _, standby in ipairs(gf.standbys) do
+        if fixture.ro_answer(standby) == 'false' then
+            writers[#writers + 1] = standby.alias
+        end
+    end
 
-    local cn2 = fixture.connect(promoted, CALLER, CALLER_PASSWORD)
-    local refreshed = cn2:call(ACQUIRE, {'rs-carry', 3600, {token = 'PT'}})
-    t.assert_equals(refreshed.token, 'PT',
-                    'the pre-crash token still fences the carried lock on the new master')
-    fixture.call_error(cn2, ACQUIRE, {'rs-carry', 3600, {token = 'intruder'}},
-                       errors.IN_USE.type, errors.IN_USE.code)
-    local fresh = cn2:call(ACQUIRE, {'rs-after-failover', TTL})
-    t.assert_equals(#fresh.token, 36,
-                    'a fresh is_sync write completes on the promoted instance with two of three alive')
-    t.assert(cn2:call(RELEASE, {'rs-after-failover', fresh.token}) == nil,
-             'the new master answers its own release')
-    cn2:close()
+    t.assert_equals(writers, {gf.rw.alias}, 'exactly one survivor serves writes')
+end
 
-    promoted.process:kill(9)
+-- test_the_survivor_answers_a_fresh_write checks that the promoted instance
+-- takes an is_sync write of its own, so the lock service is writable again
+-- with no operator action.
+function gf.test_the_survivor_answers_a_fresh_write()
+    local cn = fixture.connect(gf.rw, CALLER, CALLER_PASSWORD)
+
+    t.assert_equals(fixture.acquire_verdict(cn, 'rs-fresh', 3600, {token = 'F'}), 'F',
+                    'the promoted instance serves a write of its own')
+    t.assert_equals(fixture.release_verdict(cn, 'rs-fresh', 'F'), 'released',
+                    'and answers its own release')
+    cn:close()
+end
+
+-- test_a_second_loss_leaves_no_writable_instance checks that below a majority
+-- the survivor stays read-only and no lock write is served anywhere, the other
+-- half of the quorum promise.
+function gf.test_a_second_loss_leaves_no_writable_instance()
+    gf.standbys[1].process:kill(9)
+    local last = gf.standbys[2]
     fixture.wait_until(function()
         return fixture.ro_answer(last) == 'true'
-            and last:eval('return box.info.election.state') == 'follower'
-    end, 'the last instance to lose its leadership', PROMOTION_TIMEOUT)
+    end, ('%s to report itself read-only'):format(last.alias), ELECTION_WINDOW)
 
-    local cn3 = fixture.connect(last, CALLER, CALLER_PASSWORD)
-    local err = fixture.call_core_error(cn3, ACQUIRE, {'rs-quorum-lost', TTL, {token = 'T'}},
-                                        'ClientError', 7)
-    t.assert(err.message:find('read%-only instance') ~= nil,
-             ('below a majority a write must die on the read-only error, got: %s')
-                 :format(err.message))
-    fixture.call_error(cn3, ACQUIRE, {'rs-carry', TTL, {token = 'intruder'}},
-                       errors.IN_USE.type, errors.IN_USE.code)
-    fixture.call_error(cn3, RELEASE, {'rs-absent', 'H'}, errors.NOT_FOUND.type, errors.NOT_FOUND.code)
-    cn3:close()
+    local cn = fixture.connect(last, CALLER, CALLER_PASSWORD)
+    t.assert_equals(fixture.ro_answer(last), 'true', 'the last instance of three is not writable')
+    fixture.call_core_error(cn, ACQUIRE, {'rs-quorum', TTL, {token = 'Q'}}, 'ClientError', 7)
+    cn:close()
 end

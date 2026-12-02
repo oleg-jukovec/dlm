@@ -4,7 +4,6 @@
 --- own topology with these; what stays here is what must stay the same
 --- everywhere, starting with the documented configurations themselves.
 local t = require('luatest')
-local bit = require('bit')
 local fiber = require('fiber')
 local fio = require('fio')
 local net_box = require('net.box')
@@ -103,12 +102,6 @@ function fixture.followers_of(servers, except)
     return others
 end
 
--- row_present answers whether one instance's own copy of the lock space
--- holds a name.
-function fixture.row_present(srv, name)
-    return srv:eval('return box.space.dlm_locks:get(...) ~= nil', {name})
-end
-
 -- fetch_schema stays off: a granted user still cannot read _space or
 -- _vspace, and net.box resolves space names inside the request, so a
 -- denied select is the server's denial, not a client-side cache miss.
@@ -202,6 +195,77 @@ function fixture.timed_call(cn, name, args)
     return {ok = ok, res = res, elapsed = finished - started, finished = finished}
 end
 
+-- acquire_verdict runs one CALL of dlm.acquire and hands the verdict
+-- back as a value: the carried token of a grant, or the published type
+-- of the dlm kind that refused it. Token and kind type never look alike,
+-- so a fencing pin reads as one comparison. The options are varargs, so a
+-- wire NULL stays an argument rather than turning into an absence.
+function fixture.acquire_verdict(cn, name, ttl, ...)
+    local ok, res = pcall(cn.call, cn, 'dlm.acquire', {name, ttl, ...})
+    if ok then
+        return res.token
+    end
+    return res.type
+end
+
+-- release_verdict is the same shape for dlm.release: 'released' for a
+-- release that went through, the published type of the kind otherwise.
+function fixture.release_verdict(cn, name, token)
+    local ok, res = pcall(cn.call, cn, 'dlm.release', {name, token})
+    if ok then
+        return 'released'
+    end
+    return res.type
+end
+
+-- observations lists what an instance's metrics module reports, with the
+-- collect callbacks run so a gauge samples the instance as an exporter
+-- samples it. Values travel as text: a metrics value is a number on one
+-- build and a cdata on another.
+local function observations(srv)
+    return srv:eval([[
+        local found = {}
+        for _, observation in ipairs(require('metrics').collect({invoke_callbacks = true})) do
+            if observation.metric_name:find('^dlm_') ~= nil then
+                found[#found + 1] = {
+                    name = observation.metric_name,
+                    value = tostring(observation.value),
+                    labels = observation.label_pairs ~= nil and
+                        (function()
+                            local named = {}
+                            for label_name, label_value in pairs(observation.label_pairs) do
+                                named[#named + 1] = ('%s=%s'):format(label_name, label_value)
+                            end
+                            table.sort(named)
+                            return table.concat(named, ',')
+                        end)() or nil,
+                }
+            end
+        end
+        table.sort(found, function(a, b)
+            return (a.name .. tostring(a.labels)) < (b.name .. tostring(b.labels))
+        end)
+        return found
+    ]])
+end
+
+-- gauge_value reads one unlabeled published metrics entry off an instance.
+-- The harness labels every entry it exports, so an entry dlm publishes
+-- without labels carries the instance labels and nothing else.
+function fixture.gauge_value(srv, name)
+    for _, observation in ipairs(observations(srv)) do
+        if observation.name == name then
+            return tonumber(observation.value)
+        end
+    end
+end
+
+-- task_stats hands back what an expirationd task of this instance
+-- reports about itself, or nil while it holds no state.
+function fixture.task_stats(srv, task)
+    return srv:eval('return require("expirationd").stats(...)', {task})
+end
+
 -- read_file returns the whole content of a file.
 function fixture.read_file(path)
     local file = assert(io.open(path, 'r'))
@@ -219,51 +283,6 @@ function fixture.count_lines(text, needle)
         end
     end
     return count
-end
-
--- data_holds tells whether any xlog or snapshot below dir holds the
--- fixed string: a WAL record or a snapshot row naming a dlm space or
--- function leaves the needle in the binary bytes. It answers for the
--- data files it read, so a scan that read none is not a clean answer.
-function fixture.data_holds(dir, needle)
-    local scan_name = 'data_scan.txt'
-    local cmd = ("cd %q && find . \\( -name '*.xlog' -o -name '*.snap' \\) " ..
-                 '-exec grep -cH -- %q {} + > %q'):format(dir, needle, scan_name)
-    -- grep prints one path:count line per file it read, exits 1 when
-    -- nothing matches and find exits with its code, so the scan may
-    -- only break on a missing tool. A count above zero is the only
-    -- positive answer.
-    local status = os.execute(cmd)
-    t.assert(bit.band(status, 0xff) == 0 and bit.rshift(status, 8) <= 1,
-             ('the data scan may only break on a missing tool, got exit %d')
-                 :format(bit.rshift(status, 8)))
-    local out = fixture.read_file(fio.pathjoin(dir, scan_name))
-    os.remove(fio.pathjoin(dir, scan_name))
-    local holds, scanned = false, 0
-    for _, line in ipairs(out:split('\n')) do
-        if line ~= '' then
-            scanned = scanned + 1
-            holds = holds or line:match(':[1-9]$') ~= nil
-        end
-    end
-    t.assert(scanned > 0,
-             ('the scan of %s must read at least one xlog or snapshot')
-                 :format(dir))
-    return holds
-end
-
--- count_log_lines counts the lines of an instance log holding a fixed
--- substring. A line must be counted, not just found: a line one phase
--- wrote must not be mistaken for one a later phase wrote.
-function fixture.count_log_lines(srv, needle)
-    return fixture.count_lines(fixture.read_file(srv.log_file), needle)
-end
-
--- registration_passes counts the role's registration lines in an
--- instance log. One line per pass makes a pass the role had no reason to
--- run visible even when the schema already looked right.
-function fixture.registration_passes(srv)
-    return fixture.count_log_lines(srv, 'dlm role applied on the RW instance')
 end
 
 -- names_a_solo_instance tells whether a decoded config declares an
