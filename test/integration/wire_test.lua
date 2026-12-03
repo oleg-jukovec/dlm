@@ -747,6 +747,11 @@ function gf.test_the_survivor_answers_a_fresh_write()
     cn:close()
 end
 
+-- The deferred-registration group pins how the role reaches the wire
+-- surface: it registers only on entering read-write, so a follower takes the
+-- surface at its promotion rather than at boot, and a surface dropped while
+-- the instance stays read-write stays dropped instead of being rebuilt by
+-- the next status delivery.
 gd.before_all(function()
     gd.cluster = fixture.start_cluster('deferred_registration', storage_config())
     gd.m1, gd.m2 = gd.cluster.m1, gd.cluster.m2

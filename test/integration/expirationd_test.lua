@@ -3,6 +3,11 @@
 --- decided is read from expirationd's own stats, what a lease is worth from
 --- the fencing verdicts of `acquire` and `release`, and what is stored from
 --- the `dlm_locks_stored` gauge.
+--- Timing is measured, never shortened: the suite waits sweeps and an
+--- election out against the task's own delay and the example's election
+--- defaults, never drives the collector beyond reading its statistics, holds
+--- that a sweep never deletes a held lease, and leaves `is_master_only` unset
+--- so a promoted master collects without a config reload.
 local t = require('luatest')
 local fiber = require('fiber')
 

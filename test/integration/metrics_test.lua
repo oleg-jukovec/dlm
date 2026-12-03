@@ -1,6 +1,11 @@
 --- The published metrics catalog on a booted replicaset: which entries an
 --- instance registers, what each one observes, and how the catalog behaves
 --- across a second role pass, a cleared registry and a dropped space.
+--- No metrics rock is installed by the test gates: the Tarantool 3 binary
+--- carries the module and its version follows the build, so this suite
+--- adapts to the module the instance loads and, where that module cannot
+--- declare collector labels, pins the published direction of the catalog
+--- rather than the labeled series.
 local t = require('luatest')
 local fiber = require('fiber')
 local fio = require('fio')
@@ -51,9 +56,8 @@ local function published_entries(labeled)
     return entries
 end
 
--- declares_labels asks an instance what its own metrics module reports
--- about declared label sets: the module gained them in its 1.4.0, and a
--- build carries whatever release it bundled.
+-- declares_labels asks an instance what its own metrics module reports about
+-- declared label sets: the module gained them in its 1.4.0.
 local DECLARES_LABELS = [[
     local major, minor = tostring(require('metrics')._VERSION or ''):match('^(%d+)%.(%d+)')
     major, minor = tonumber(major), tonumber(minor)

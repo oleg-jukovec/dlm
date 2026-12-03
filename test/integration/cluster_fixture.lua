@@ -3,6 +3,16 @@
 --- and the example deployments README.md documents. Suites build their
 --- own topology with these; what stays here is what must stay the same
 --- everywhere, starting with the documented configurations themselves.
+--- A documented block is the tested configuration: a suite boots the block
+--- its selector finds, so editing that block changes what the suite
+--- verifies. The expirationd task declaration is the marker that tells the
+--- two three-instance blocks apart, so moving it moves a block between the
+--- selectors. The examples declare no superuser, because a CALLer needs only
+--- EXECUTE on the two stored procedures; the fixture appends luatest's own
+--- superuser for the harness console and changes nothing else. Each example
+--- declares its own listen ports: ports are host-global and every cluster
+--- boots through this fixture, so a copied port range would make two
+--- examples fight over one port.
 local t = require('luatest')
 local fiber = require('fiber')
 local fio = require('fio')

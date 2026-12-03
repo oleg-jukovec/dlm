@@ -1,7 +1,8 @@
 --- The suite doctrine, read back off the tree: what a suite may drive,
 --- what it may not reach for, and how its names, comments and body shape
---- are held to it. CONTRIBUTING.md states the same list for contributors,
---- and the last case checks that the two do not drift apart.
+--- are held to it. The refused list and its exemptions live in this file,
+--- and CONTRIBUTING.md points here from its Writing tests rules instead of
+--- copying them; the last case checks that the pointer stands.
 ---
 --- Pure Lua: no box.cfg, no boot. The tree is read as text.
 local t = require('luatest')
@@ -23,6 +24,13 @@ local SELF = 'suite_audit_test.lua'
 -- into, and putting that stand-in in place is its whole job.
 local STAND_IN = 'metrics_degradation_test.lua'
 local STAND_IN_ALLOWED = {'package.loaded', 'package.loaders'}
+
+-- What the applier writes and what the documented examples show are not dlm
+-- state, so `fixture.read_file` and `fixture.count_lines` over captured boot
+-- output and the README example extraction are the allowed readings. The
+-- entries below that name a log line standing in for a published answer,
+-- `count_log_lines` among them, are refused because the substitution is the
+-- reach, whatever file the line comes from.
 
 -- What no suite may reach for, one line per pattern, with what it hides.
 local BANNED = {
@@ -337,18 +345,20 @@ function g.test_no_helper_is_written_twice()
     t.assert_equals(shared, {}, 'no helper is written by two files')
 end
 
--- test_contributing_states_the_doctrine checks that the developer doc
--- carries the writing rules and names everything refused above, so that a
--- contributor can look a pattern up and the doc cannot drift away from the
--- rule that enforces it.
-function g.test_contributing_states_the_doctrine()
+-- test_contributing_carries_the_writing_rules checks that the developer doc
+-- carries the writing rules and sends the reader to this file for the refused
+-- list, which is the one place that list and its exemptions are kept.
+function g.test_contributing_carries_the_writing_rules()
     local doc = contract.read_source(CONTRIBUTING)
     t.assert_str_contains(doc, '## Writing tests', 'CONTRIBUTING must carry the writing rules')
-    local unnamed = {}
-    for _, entry in ipairs(BANNED) do
-        if doc:find(entry.pattern, 1, true) == nil then
-            unnamed[#unnamed + 1] = entry.pattern
+    t.assert_str_contains(doc, 'BANNED', 'CONTRIBUTING must point at the refused list')
+    local lines, unpointed = doc:split('\n'), {}
+    for number, line in ipairs(lines) do
+        local names_the_list = ('%s %s'):format(line, lines[number + 1] or '')
+        if line:find('BANNED', 1, true) ~= nil
+           and names_the_list:find(SELF, 1, true) == nil then
+            unpointed[#unpointed + 1] = line
         end
     end
-    t.assert_equals(unnamed, {}, 'CONTRIBUTING names every refused pattern')
+    t.assert_equals(unpointed, {}, 'the doc line naming the refused list names this file')
 end

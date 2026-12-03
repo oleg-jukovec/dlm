@@ -231,6 +231,9 @@ g.after_all(function()
     g.cluster, g.solo = nil, nil
 end)
 
+-- The restart group boots the documented block as it stands and kills the
+-- instance with kill(9) rather than stopping it: a clean handover would
+-- stand in for the abrupt loss these durability pins are about.
 gr.before_all(function()
     local cfg = fixture.add_harness_superuser(table.deepcopy(fixture.single_node_example()))
     gr.cluster = fixture.start_cluster('single_node_restart', cfg)

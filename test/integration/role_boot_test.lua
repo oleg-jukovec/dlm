@@ -24,10 +24,12 @@ local TTL = 30
 local ADMIN = 'client'
 local ADMIN_PASSWORD = 'secret'
 
--- This suite is not a documented example: it names one instance and its own
--- listen address, and gives it the election the documented single-node block
--- gives its solo instance, because a lock write needs an instance that owns
--- the synchronous-transaction queue.
+-- This suite is not a documented example: it writes its own config and names
+-- its own listen ports, because ports are host-global and the example-booted
+-- suites already own the ranges their blocks declare. It gives the instance
+-- the election the documented single-node block gives its solo instance,
+-- because a lock write needs an instance that owns the
+-- synchronous-transaction queue.
 local LISTEN = '127.0.0.1:3331'
 local REFUSED_LISTEN = '127.0.0.1:3341'
 
@@ -138,7 +140,9 @@ end
 -- test_the_instance_loads_the_installed_tree checks that both the role and the
 -- library come from the installed rock rather than from the source tree beside
 -- the test, which is what keeps an integration instance honest about what it
--- runs.
+-- runs. The negative control for this pin: with the installed tree in place,
+-- moving the installed roles/dlm.lua away must make the boot fail, so a boot
+-- that passes proves the copy under .rocks is the one being tested.
 function g.test_the_instance_loads_the_installed_tree()
     local loaded = g.solo:eval([[
         local found = {}

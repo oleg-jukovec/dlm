@@ -249,6 +249,12 @@ g.after_all(function()
     g.cluster, g.rw, g.followers = nil, nil, nil
 end)
 
+-- The failover group boots the documented replicaset with no tuning of its
+-- own and waits a failover out on the example's election defaults. A pin of
+-- a lost master reads writability off `box.info.ro`: the synchronous-queue
+-- owner keeps naming the old owner while an instance is a follower, so it
+-- cannot say who is writable. An instance that has to die is killed with
+-- kill(9), so a clean leadership handover cannot stand in for the loss.
 gf.before_all(function()
     local cfg = fixture.add_harness_superuser(table.deepcopy(fixture.replicaset_example()))
     gf.cluster = fixture.start_cluster('replicaset_failover', cfg)
