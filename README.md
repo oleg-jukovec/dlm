@@ -1,9 +1,42 @@
 # DLM - Distributed Lock Manager for Tarantool 3
 
-DLM provides cluster-wide exclusive locks for Tarantool 3
-applications: any instance of a cluster locks a named resource against
-every other instance, and the lock state lives in the cluster itself,
-so no external coordination service is required.
+DLM is a distributed lock manager for Tarantool 3: you run a Tarantool 3
+cluster with the dlm role, and your applications use that cluster to
+coordinate exclusive access to named resources. An application is any
+IPROTO client on any host: it carries no DLM code of its own and reaches
+the lock service with a plain CALL on two stored procedures, gated by
+the execute grant. `dlm.acquire` takes a named lock for a timed lease
+and answers the token that now holds it; `dlm.release` deletes the lock
+when the token matches the one that holds it. The cluster keeps the lock
+state itself — one row per name, written synchronously by the elected
+read-write master and replicated to every instance — so a lock is
+exclusive across the whole cluster and survives a failover, and no
+external coordination service is required. Code running inside a cluster
+instance reaches the same locks through the `dlm` Lua module instead.
+
+```mermaid
+flowchart LR
+    appA["Application A<br/>(any IPROTO client)"]
+    appB["Application B<br/>(any IPROTO client)"]
+    inside["Code inside the cluster<br/>require('dlm')"]
+    subgraph cluster["Tarantool 3 cluster, roles: [roles.dlm]"]
+        master["Read-write master<br/>elected: the only writer"]
+        follower1["Follower"]
+        follower2["Follower"]
+        locks[("dlm_locks<br/>one replicated row per name:<br/>token + lease")]
+        master -->|"synchronous writes"| locks
+        locks -.->|replication| follower1
+        locks -.->|replication| follower2
+    end
+    appA -->|"CALL dlm.acquire, dlm.release"| master
+    appB -->|"CALL dlm.acquire, dlm.release"| master
+    inside -->|"acquire, release"| master
+```
+
+Every lock decision runs on the elected writer: a call that lands on
+a follower is not redirected, and Lock semantics states what it
+answers. Followers carry the replicated copy that becomes the next
+writer on a failover.
 
 ## Requirements
 
@@ -328,6 +361,22 @@ attempt, like no `timeout` at all.
 other outcome is an error.
 
 ### Lock semantics
+
+```mermaid
+flowchart TD
+    call["acquire(name, ttl[, opts])"] --> state{"the state of the name<br/>on the writer"}
+    state -- "absent, or lease expired" --> grant["granted: carried token or minted UUID,<br/>ttl counts from that moment"]
+    state -- "held, opts.token is the holder" --> refresh["refreshed: same token,<br/>lease extended, at once"]
+    state -- "held by another token" --> conflict{"opts.timeout?"}
+    conflict -- "absent" --> inuse["DLM_IN_USE"]
+    conflict -- "seconds" --> wait["repeat the decision until the name<br/>frees, the lease dies, or the<br/>patience runs out"]
+    wait -- "wins" --> grant
+    wait -- "patience runs out" --> inuse
+```
+
+The picture draws one acquire attempt's decision; the bullets state
+the rules in full — release's refusals, what a call on a follower
+answers, and what happens to a dead row among them.
 
 - A lock is held by an exact token string: pass your own token or let
   DLM mint a UUID, and the effective token is always returned.
