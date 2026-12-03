@@ -3,6 +3,22 @@
 Developer-facing guide: toolchain, test gates and repository conventions.
 For the user-facing description and installation see README.md.
 
+## Contents
+
+- [Toolchain](#toolchain)
+- [Test gates](#test-gates)
+- [Writing tests](#writing-tests)
+  - [What a test may drive](#what-a-test-may-drive)
+  - [What a test may not reach for](#what-a-test-may-not-reach-for)
+  - [Shape: arrange, act, assert](#shape-arrange-act-assert)
+  - [One case per test](#one-case-per-test)
+  - [Names and comments](#names-and-comments)
+  - [Levels and file names](#levels-and-file-names)
+  - [Isolation](#isolation)
+  - [The harness contract](#the-harness-contract)
+  - [What no published driver reaches](#what-no-published-driver-reaches)
+- [Repository layout](#repository-layout)
+
 ## Toolchain
 
 The module requires Tarantool 3.3.1 or newer (CE or EE) and `tt`. All

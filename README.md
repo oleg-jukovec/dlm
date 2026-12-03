@@ -38,6 +38,26 @@ a follower is not redirected, and Lock semantics states what it
 answers. Followers carry the replicated copy that becomes the next
 writer on a failover.
 
+## Contents
+
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Single-node cluster](#single-node-cluster)
+- [Replicaset cluster](#replicaset-cluster)
+- [Collecting expired lock rows](#collecting-expired-lock-rows)
+- [Two ways to use it](#two-ways-to-use-it)
+  - [Over IPROTO](#over-iproto)
+  - [As a Lua module](#as-a-lua-module)
+- [API](#api)
+  - [Arguments](#arguments)
+  - [Lock semantics](#lock-semantics)
+  - [Access](#access)
+  - [Module errors](#module-errors)
+  - [Core errors](#core-errors)
+  - [Metrics](#metrics)
+- [Development](#development)
+- [License](#license)
+
 ## Requirements
 
 Tarantool 3.3.1 or newer (CE or EE) and `tt`.

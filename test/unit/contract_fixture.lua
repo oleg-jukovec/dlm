@@ -1,7 +1,9 @@
 --- The shapes the unit suites share: an argument refusal, a raised value
 --- checked against a published kind pair, the kind a raised answer names,
---- and the source walk the two auditing suites read the tree through. It
---- runs no box and boots nothing.
+--- the source walk the two auditing suites read the tree through, and the
+--- shared markdown reading the two doc-pin suites read both public docs
+--- through: their headings, their Contents lists and their fenced blocks.
+--- It runs no box and boots nothing.
 local t = require('luatest')
 local fio = require('fio')
 
@@ -87,6 +89,73 @@ function contract.read_source(path)
     local content = file:read('a')
     assert(file:close())
     return content
+end
+
+-- contract.md_anchor hands back the in-page anchor the markdown renderer
+-- gives a heading: lowercase, every character that is not a letter, a
+-- digit, a space, a hyphen or an underscore dropped, each space turned
+-- into one hyphen.
+function contract.md_anchor(text)
+    return text:lower():gsub('[^%w %-%_]', ''):gsub(' ', '-')
+end
+
+-- contract.md_headings lists, in document order, one entry per heading
+-- line that sits outside a fenced block: the line number, the level (the
+-- count of leading `#`) and the heading text. A line opening with three
+-- backticks toggles the fenced state, so fenced content never reads as a
+-- heading.
+function contract.md_headings(path)
+    local found, fenced = {}, false
+    for number, line in ipairs(contract.read_source(path):split('\n')) do
+        if line:match('^```') ~= nil then
+            fenced = not fenced
+        elseif not fenced then
+            local hashes, text = line:match('^(#+) +(.+)')
+            if hashes ~= nil then
+                found[#found + 1] = {line = number, level = #hashes, text = text}
+            end
+        end
+    end
+    return found
+end
+
+-- contract.md_fences lists, in document order, the line number of every
+-- opening fence of path whose info string is info: a fence line is three
+-- backticks plus the info string, so `mermaid` blocks are located without
+-- reading what they hold.
+function contract.md_fences(path, info)
+    local found, fenced = {}, false
+    for number, line in ipairs(contract.read_source(path):split('\n')) do
+        local opener = line:match('^```(%S*)%s*$')
+        if opener ~= nil then
+            if not fenced and opener == info then
+                found[#found + 1] = number
+            end
+            fenced = not fenced
+        end
+    end
+    return found
+end
+
+-- contract.toc_links lists, in document order, one entry per markdown
+-- list item between the file's `## Contents` heading and the next
+-- heading line: the indentation in leading spaces and the link target.
+-- The list is empty when the file carries no `## Contents` heading.
+function contract.toc_links(path)
+    local found, inside = {}, false
+    for _, line in ipairs(contract.read_source(path):split('\n')) do
+        if not inside then
+            inside = line:match('^## Contents%s*$') ~= nil
+        elseif line:match('^#') ~= nil then
+            break
+        else
+            local spaces, target = line:match('^( *)%-%s+%[.-%]%((#[^)]*)%)')
+            if spaces ~= nil then
+                found[#found + 1] = {indent = #spaces, href = target}
+            end
+        end
+    end
+    return found
 end
 
 return contract
