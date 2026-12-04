@@ -1,0 +1,57 @@
+name: rockspec
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['**']
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rockspec:
+    # A push to a same-repository branch and the pull request that branch
+    # carries are the same commit: only the push runs.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      # Keep this tag equal to the newest cell of the unit and
+      # integration matrices.
+      matrix:
+        tarantool: ['3.9']
+
+    container:
+      image: tarantool/tarantool:${{ matrix.tarantool }}
+
+    steps:
+      # The image carries neither git, make, unzip, a C toolchain nor
+      # Node 24: the gates and the pinned actions need them. Keep the
+      # Node tarball tag on the `using:` runtime the actions declare.
+      - name: Install the toolchain
+        run: |
+          apt-get update && apt-get install -y git make xz-utils unzip cmake gcc
+          curl -fsSL https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.xz \
+            | tar -xJ -C /usr/local --strip-components=1
+
+      - uses: actions/checkout@v7
+
+      # The Make gates build the tree through the scm rockspec; this gate
+      # runs the lint and the install recipe the release rockspec ships,
+      # straight from the working tree: `rocks make` never fetches, so the
+      # gate holds before the release tag exists.
+      - name: Lint the release rockspec
+        run: tt rocks lint dlm-0.1.0-1.rockspec
+
+      - name: Build through the release rockspec
+        run: tt rocks make dlm-0.1.0-1.rockspec
