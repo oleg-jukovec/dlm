@@ -46,3 +46,43 @@ jobs:
       # rockspec, so the gate needs no edits per release.
       - name: Install the rock from the tag
         run: tt rocks install "./dlm-${GITHUB_REF##*/}-1.rockspec"
+
+  # The version.lua header calls it the single source of truth for the
+  # module version: hold it against the pushed tag. The checkout is the
+  # tagged commit, so the users get exactly this file.
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      # Keep this tag equal to the newest cell of the unit and
+      # integration matrices.
+      matrix:
+        tarantool: ['3.9']
+
+    container:
+      image: tarantool/tarantool:${{ matrix.tarantool }}
+
+    steps:
+      # The image carries neither git, make, unzip, a C toolchain nor
+      # Node 24: the gates and the pinned actions need them. Keep the
+      # Node tarball tag on the `using:` runtime the actions declare.
+      - name: Install the toolchain
+        run: |
+          apt-get update && apt-get install -y git make xz-utils unzip cmake gcc
+          curl -fsSL https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.xz \
+            | tar -xJ -C /usr/local --strip-components=1
+
+      - uses: actions/checkout@v7
+
+      # Requiring the module is the way the users read the version:
+      # `dlm._VERSION` is `require('dlm.version')`, and a broken file
+      # dies the require. The tag name and the module version must be
+      # the same bare version string.
+      - name: Check the module version against the tag
+        run: |
+          tag="${GITHUB_REF##*/}"
+          version="$(tarantool -e "print(require('dlm.version'))")"
+          echo "tag $tag, module version $version"
+          test "$version" = "$tag"
