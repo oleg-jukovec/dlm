@@ -4,9 +4,9 @@
 --- role's business: the cluster config declares them (the execute
 --- grant on the two stored functions under
 --- credentials.users.<name>.privileges), and the config applier
---- re-issues them whenever it runs after the surface exists. The one
---- global name a garbage collection task resolves is the role's as
---- well, and unlike the two procedures apply() installs it and dlm's
+--- re-issues them whenever it runs after the surface exists. The two
+--- global names a garbage collection task resolves are the role's as
+--- well, and unlike the two procedures apply() installs them and dlm's
 --- metrics catalog on every instance of the group, a read-only one
 --- included.
 local log = require('log')
@@ -26,16 +26,17 @@ local FUNCTIONS = {
      body = 'function(...) return require("dlm.core").release(...) end'},
 }
 
--- install_gc_hook installs the one global key an expirationd task
+-- install_gc_hook installs the two global names an expirationd task
 -- resolves: expirationd looks a hook name up in the process globals,
--- and a stored procedure cannot serve an iterator-shaped hook, since
--- the worker takes the CALL's msgpack answer where it wants the
--- iterator. The key carries the entry's own dotted name and stays
--- flat, because a global `dlm` table would put in the instance a
--- namespace the library surface refuses. apply() calls it before its
--- read-only check: a follower runs task passes too.
+-- and a stored procedure cannot serve a hook shaped like an iterator or
+-- a per-row verdict, since the worker wants a Lua function it calls in
+-- its own fiber. The keys keep their flat dotted names and stay flat,
+-- because a global `dlm` table would put in the instance a namespace
+-- the library surface refuses. apply() calls it before its read-only
+-- check: a follower runs task passes too.
 local function install_gc_hook()
     _G['dlm.iterate_expired'] = core.iterate_expired
+    _G['dlm.collect_expired'] = core.collect_expired
 end
 
 -- The history the watcher needs. The core gives on_event no per

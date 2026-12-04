@@ -510,4 +510,69 @@ function core.iterate_expired(subject)
     end, state, control
 end
 
+-- collect_expired is the hook an expirationd task names in its
+-- process_expired_tuple option: it is handed a row the task's own
+-- predicate already judged collectable, and it collects the row only
+-- if a fresh read inside the deleting transaction still judges it so.
+-- A predicate that yields between reading a row and judging its fate
+-- carries that verdict over a window in which a holder can refresh
+-- the lease; the verdict is stale the moment the window closes, and
+-- only the fresh read inside this transaction is the one that counts.
+--
+-- The read, the decision and the delete share one transaction with no
+-- yield between them, so the only writer that can still slip in is one
+-- whose transaction started before this read and has not finished
+-- committing; MVCC answers that with a conflict abort, which this
+-- entry contains rather than re-raising: the row survives the pass and
+-- the next pass decides again from state as new as itself. Nothing
+-- escapes to the task as an error, so no conflicting batch can end its
+-- worker fiber and the task's cycle is never interrupted.
+--
+-- Under atomic_iteration the pass holds one transaction open across
+-- the whole batch, and this hook's own transaction would be a nested
+-- begin, which the core refuses: the pairing leaves atomic_iteration
+-- unset, the way the documented block has it.
+--
+-- The second argument is the task's own args, which configure its
+-- predicate: this entry decides from dlm's expiry field alone, hence
+-- the unused argument, hence the scoped ignore.
+-- luacheck: push ignore 212
+function core.collect_expired(space, args, tuple)
+    -- The hand-over is checked before any storage access, the way every
+    -- published entry answers a bad argument: the space the task points
+    -- at is a name or an id, and the row it hands over carries a lock
+    -- name. A pairing that hands over anything else is miswired, and
+    -- DLM_ILLEGAL_PARAMS is the answer that names itself and lands in
+    -- dlm_errors_total; an unchecked index would hand the task an
+    -- anonymous core error instead.
+    if type(space) ~= 'string' and not is_integer(space) then
+        errors.new(errors.ILLEGAL_PARAMS,
+                   'dlm.collect_expired space must be a space name or an id')
+    end
+    if (type(tuple) ~= 'table' and type(tuple) ~= 'cdata')
+       or not is_string(tuple[NAME], MAX_NAME_LEN) then
+        errors.new(errors.ILLEGAL_PARAMS,
+                   ('dlm.collect_expired row must carry a name of 1..%d bytes')
+                   :format(MAX_NAME_LEN))
+    end
+    space = box.space[space]
+    local name = tuple[NAME]
+    local ok, err = pcall(transact, function()
+        local row = space:get({name})
+        -- An absent row was collected or replaced already; a live one
+        -- is a holder's refresh that won the window. Both simply wait
+        -- for the next pass, which will read them anew.
+        if row ~= nil and row[EXPIRES_AT] <= fiber.time() then
+            space:delete({name})
+        end
+    end)
+    -- A conflict is the race the hook exists to absorb. Every other
+    -- failure -- a dropped space, a sync-queue refusal -- is the
+    -- task's to hear, exactly as an unguarded delete would report it.
+    if not ok and not is_conflict(err) then
+        error(err, 0)
+    end
+end
+-- luacheck: pop
+
 return core

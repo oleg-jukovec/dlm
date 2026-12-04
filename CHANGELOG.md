@@ -30,9 +30,9 @@ exclusive access to named resources through it.
   read-write master, installs the garbage-collection hook, and refuses
   any configuration parameter.
 - The `dlm` Lua module for code running inside a cluster instance:
-  `init`, `free`, `acquire`, `release`, `iterate_expired` and
-  `_VERSION`. Requiring it runs no box.cfg, starts nothing and sets no
-  global.
+  `init`, `free`, `acquire`, `release`, `iterate_expired`,
+  `collect_expired` and `_VERSION`. Requiring it runs no box.cfg,
+  starts nothing and sets no global.
 - Six error kinds that keep their `type` and `code` across IPROTO, in
   the `0x444C4D` base: `DLM_ILLEGAL_PARAMS`, `DLM_IN_USE`,
   `DLM_NOT_FOUND`, `DLM_STALE_TOKEN`, `DLM_NOT_INITIALIZED` and

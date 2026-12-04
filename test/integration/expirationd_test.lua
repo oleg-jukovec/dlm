@@ -1,5 +1,6 @@
 --- The garbage-collection pairing README.md documents: the role plus an
---- expirationd task that names the cutter the role installs. What a pass
+--- expirationd task that names the cutter and the collector the role
+--- installs. What a pass
 --- decided is read from expirationd's own stats, what a lease is worth from
 --- the fencing verdicts of `acquire` and `release`, and what is stored from
 --- the `dlm_locks_stored` gauge.
@@ -19,6 +20,8 @@ local gs = t.group('dlm_gc_scratch')
 
 local ACQUIRE = 'dlm.acquire'
 local STORED = 'dlm_locks_stored'
+local EXPIRED = 'dlm_locks_expired_total'
+local RELEASED = 'dlm_locks_released_total'
 
 local CALLER = 'app_user'
 local CALLER_PASSWORD = 'secret'
@@ -83,6 +86,19 @@ local function decided_by_task(srv)
     return stats ~= nil and stats.checked_count or nil
 end
 
+-- counted_across totals what one counter of the published catalog reports
+-- over the instances of the pairing cluster. The task the documented block
+-- declares runs on every instance of the group, so the hand-over or the
+-- delete of one sweep belongs to whichever instance ran it, and a dlm series
+-- is per instance by construction.
+local function counted_across(servers, name)
+    local total = 0
+    for _, srv in ipairs(servers) do
+        total = total + (fixture.gauge_value(srv, name) or 0)
+    end
+    return total
+end
+
 g.before_all(function()
     EXAMPLE = fixture.gc_example()
     TASK_NAME, TASK_OPTIONS = gc_task(EXAMPLE)
@@ -105,14 +121,17 @@ end)
 
 -- test_the_pairing_example_names_the_cutter_the_role_installs checks that the
 -- block this suite boots is the pairing README shows: both roles enabled, one
--- task over dlm_locks, pointed at the expiry field and at the cutter.
+-- task over dlm_locks, pointed at the expiry field, at the cutter and at the
+-- collector the role installs, and with no atomic batch for the collector's
+-- own transactions to nest under.
 function g.test_the_pairing_example_names_the_cutter_the_role_installs()
     t.assert_equals(EXAMPLE.roles, {'roles.dlm', 'roles.expirationd'},
                     'the pairing example enables both roles once at the top level')
     t.assert_equals(TASK_OPTIONS.iterate_with, 'dlm.iterate_expired',
                     'the task names the cutter the role installs')
-    t.assert_equals(TASK_OPTIONS.atomic_iteration, true,
-                    'the task decides and deletes without a gap between them')
+    t.assert(TASK_OPTIONS.process_expired_tuple == 'dlm.collect_expired'
+             and TASK_OPTIONS.atomic_iteration == nil,
+             'the task names the collector the role installs and takes no atomic batch')
 end
 
 -- test_a_held_lease_survives_several_sweeps checks that the documented task
@@ -169,8 +188,11 @@ end
 
 -- test_a_pass_decides_exactly_the_inert_row checks that one inert row among
 -- live leases is the only row a pass decides, the other half of the bound
--- the cutter puts on a pass.
+-- the cutter puts on a pass, and that the collector follows the decision it
+-- was handed: a fresh verdict of inert inside the deleting transaction is a
+-- delete, and the gauge is where the collected row stops counting.
 function g.test_a_pass_decides_exactly_the_inert_row()
+    local stored_before = fixture.gauge_value(g.rw, STORED)
     local tokens = {}
     for number = 1, 4 do
         tokens[number] = fixture.acquire_verdict(g.caller, ('gc-prefix-%d'):format(number),
@@ -182,6 +204,11 @@ function g.test_a_pass_decides_exactly_the_inert_row()
         return decided_by_task(g.rw) > before
     end, 'the pass over the inert row', COLLECTION_LIMIT)
     local decided = decided_by_task(g.rw) - before
+    -- The four live leases stay stored; only the row the collector read
+    -- inert inside its own transaction leaves the space.
+    fixture.wait_until(function()
+        return fixture.gauge_value(g.rw, STORED) == stored_before + 4
+    end, 'the decided inert row to leave dlm_locks', COLLECTION_LIMIT)
 
     t.assert_equals(decided, 1, 'the window that collected the inert row decided that row alone')
     for number, token in ipairs(tokens) do
@@ -189,13 +216,43 @@ function g.test_a_pass_decides_exactly_the_inert_row()
     end
 end
 
+-- test_a_collected_row_is_counted_as_a_hand_over_only checks that the
+-- documented pairing moves one entry of the published catalog and one only:
+-- the pass that collected the inert row accounted the hand-over it was
+-- given, the delete the collector ran inside its own transaction accounted
+-- no release, and the collected row is gone for the lock surface as well.
+function g.test_a_collected_row_is_counted_as_a_hand_over_only()
+    local counted = counted_across(g.servers, EXPIRED)
+    local released = counted_across(g.servers, RELEASED)
+    local stored = fixture.gauge_value(g.rw, STORED)
+    g.caller:call(ACQUIRE, {'gc-counted', FLOOR_TTL, {token = 'K'}})
+    fixture.wait_until(function()
+        return fixture.gauge_value(g.rw, STORED) == stored
+    end, 'the documented sweep to collect the inert row', COLLECTION_LIMIT)
+
+    t.assert(counted_across(g.servers, EXPIRED) > counted,
+             'the pass that collected the row accounted the hand-over it was handed')
+    t.assert_equals(counted_across(g.servers, RELEASED), released,
+                    'the collector deleted the row without accounting a release')
+    t.assert_equals(fixture.release_verdict(g.caller, 'gc-counted', 'K'), errors.NOT_FOUND.type,
+                    'the collected lock is answered as gone')
+end
+
 -- test_a_refreshed_lease_is_never_cut_through checks that a lease renewed
--- faster than the sweep is never collected, the rule the documented atomic
--- shape rests on: the read that decides a row is inert and the delete that
--- follows it are not separated by a yield.
+-- faster than the sweep is never collected: every decision the documented
+-- task takes about the row is taken from a read as fresh as the delete it
+-- authorizes, and through the whole soak each renewal is the plain refresh.
 function g.test_a_refreshed_lease_is_never_cut_through()
     g.caller:call(ACQUIRE, {'gc-soak', FLOOR_TTL, {token = 'S'}})
     local refused, answer = refreshing_holds(g.caller, 'gc-soak', 'S', FLOOR_TTL, SOAK_SECONDS)
+    -- The verdict speaks about the lease as of the soak's end, so it must
+    -- not race the clock: a refresh CALL a busy runner holds open for a
+    -- second stamps its floor lease a second before it answers, and by the
+    -- verdict the row can be a corpse no sweep ever collected -- a latency
+    -- outcome, not a lost lease. The holder first takes a long lease under
+    -- its own token: alive or dead, that call settles the row, and the
+    -- release below is then only the fencing question.
+    g.caller:call(ACQUIRE, {'gc-soak', HELD_TTL, {token = 'S'}})
 
     t.assert_equals(refused, 0, ('no sweep cut the refreshed lease, last refusal: %s')
                         :format(tostring(answer)))
@@ -303,11 +360,14 @@ gs.after_all(function()
     gs.cluster, gs.srv, gs.rw = nil, nil, nil
 end)
 
--- test_a_yielding_predicate_with_atomic_iteration_keeps_a_live_lease checks
--- that the shape README names as a caveat holds: a task that decides from a
--- read separated from the delete by a yield, with atomic_iteration set,
--- leaves a concurrently refreshed lease in place.
-function gs.test_a_yielding_predicate_with_atomic_iteration_keeps_a_live_lease()
+-- test_a_yielding_predicate_with_the_collector_keeps_a_live_lease checks that
+-- the shape README prescribes for a task whose predicate decides from a read
+-- separated from the delete by a yield holds: the predicate below judges
+-- every row collectable, and what executes is the collector's fresh read
+-- inside the deleting transaction. A concurrently refreshed lease is spared
+-- every pass, no conflict ever reaches the task's worker fiber, and the
+-- task's cycle is never interrupted.
+function gs.test_a_yielding_predicate_with_the_collector_keeps_a_live_lease()
     gs.srv:eval([[
         local fiber = require('fiber')
         local expirationd = require('expirationd')
@@ -318,19 +378,26 @@ function gs.test_a_yielding_predicate_with_atomic_iteration_keeps_a_live_lease()
                                   fiber.sleep(0.3)
                                   return true
                               end,
-                              {atomic_iteration = true, full_scan_delay = 1})
+                              {process_expired_tuple = require('dlm').collect_expired,
+                               full_scan_delay = 1})
         end
     ]])
     gs.caller:call(ACQUIRE, {'gc-scratch', FLOOR_TTL, {token = 'Y'}})
 
     local refused, answer = refreshing_holds(gs.caller, 'gc-scratch', 'Y', FLOOR_TTL, SOAK_SECONDS)
     local stats = fixture.task_stats(gs.srv, 'gc-scratch-task')
+    -- As in the other soaks the verdict must not race the clock: the holder
+    -- takes a long lease under its own token, so the release below asks
+    -- about the lease the collector spared, not about a floor ttl a stalled
+    -- CALL left expired on its own.
+    gs.caller:call(ACQUIRE, {'gc-scratch', HELD_TTL, {token = 'Y'}})
 
-    t.assert(stats ~= nil and stats.expired_count > 0,
-             ('the predicate must have decided the live row collectable, got %s')
-                 :format(tostring(stats and stats.expired_count)))
-    t.assert_equals(refused, 0, ('a batch that raced a refresh must not cost the lease, last refusal: %s')
+    t.assert(stats ~= nil and stats.expired_count > 0 and stats.restarts == 1,
+             ('the predicate must have judged the live row collectable on every ' ..
+              'pass without ever interrupting the task cycle, got %s')
+                 :format(tostring(stats)))
+    t.assert_equals(refused, 0, ('the collector must have spared every refreshed lease, last refusal: %s')
                         :format(tostring(answer)))
     t.assert_equals(fixture.release_verdict(gs.caller, 'gc-scratch', 'Y'), 'released',
-                    'the holder still fences its lock after the aborted batches')
+                    'the holder still fences its lock after the stale predicate verdicts')
 end

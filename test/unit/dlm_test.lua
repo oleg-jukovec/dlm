@@ -16,6 +16,7 @@ local SURFACE = {
     acquire = 'function',
     release = 'function',
     iterate_expired = 'function',
+    collect_expired = 'function',
 }
 
 -- global_names snapshots the process globals under a name.
@@ -61,7 +62,7 @@ function g.test_require_installs_no_global_name()
 end
 
 -- test_exports_are_exactly_the_published_set checks that the module
--- carries the six published exports, each with its kind of value, and
+-- carries the seven published exports, each with its kind of value, and
 -- nothing else.
 function g.test_exports_are_exactly_the_published_set()
     local dlm = require('dlm')

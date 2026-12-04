@@ -180,29 +180,40 @@ function g.test_the_role_leaves_no_global_dlm_table()
     t.assert_equals(installed, {}, 'no instance holds a global dlm table')
 end
 
--- test_the_gc_hook_key_resolves_to_the_exported_cutter checks that the one
--- global name the role installs is the published hook, pointing at the
--- cutter the library exports.
-function g.test_the_gc_hook_key_resolves_to_the_exported_cutter()
+-- test_the_gc_hook_keys_resolve_to_the_exported_hooks checks that both
+-- global names the role installs are the published hooks, pointing at the
+-- cutter and the collector the library exports.
+function g.test_the_gc_hook_keys_resolve_to_the_exported_hooks()
     local wrong = {}
     for _, srv in ipairs({g.m1, g.m2}) do
         if not srv:eval([[
             return rawget(_G, 'dlm.iterate_expired') == require('dlm').iterate_expired
+               and rawget(_G, 'dlm.collect_expired') == require('dlm').collect_expired
         ]]) then
             wrong[#wrong + 1] = srv.alias
         end
     end
-    t.assert_equals(wrong, {}, 'the hook key resolves to the exported cutter')
+    t.assert_equals(wrong, {}, 'the hook keys resolve to the exported hooks')
 end
 
--- test_the_gc_hook_name_answers_a_denial_on_the_wire checks that installing
+-- test_the_gc_cutter_name_answers_a_denial_on_the_wire checks that installing
 -- that key adds nothing to the wire surface: a CALLer without a grant on it
 -- hears the core denial, not the not-defined answer.
-function g.test_the_gc_hook_name_answers_a_denial_on_the_wire()
+function g.test_the_gc_cutter_name_answers_a_denial_on_the_wire()
     local err = fixture.call_core_error(g.caller, 'dlm.iterate_expired', {'dlm_locks'},
                                         'AccessDeniedError', 42)
     t.assert(err.message:find('is denied') ~= nil,
-             ('the hook name is denied rather than missing: %s'):format(err.message))
+             ('the cutter name is denied rather than missing: %s'):format(err.message))
+end
+
+-- test_the_gc_collector_name_answers_a_denial_on_the_wire checks that the
+-- same holds for the second hook key: the collector is a global the task
+-- resolves, not a name the wire serves.
+function g.test_the_gc_collector_name_answers_a_denial_on_the_wire()
+    local err = fixture.call_core_error(g.caller, 'dlm.collect_expired', {'dlm_locks'},
+                                        'AccessDeniedError', 42)
+    t.assert(err.message:find('is denied') ~= nil,
+             ('the collector name is denied rather than missing: %s'):format(err.message))
 end
 
 -- test_a_second_registration_pass_leaves_the_caller_served checks that

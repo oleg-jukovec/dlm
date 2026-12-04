@@ -239,6 +239,7 @@ the lock space itself.
 | `dlm.init()`                         | creates the lock space; the DLM role calls it, an application normally does not                                       | nothing                                              |
 | `dlm.free()`                         | drops the lock space and every lease in it                                                                            | nothing                                              |
 | `dlm.iterate_expired(task or space)` | hands a GC task an iterator over the expired leases, cut at the first live one; the DLM role installs it for GC tasks | iterator over the rows expired before the pass began |
+| `dlm.collect_expired(space, args, tuple)` | collects one row a GC task judged collectable, deciding again in the deleting transaction; the DLM role installs it for GC tasks | nothing |
 | `dlm._VERSION`                       | the module version                                                                                                    | a semver string                                      |
 
 ```lua
@@ -464,10 +465,14 @@ expirationd role in a three-instance replicaset and declares one
 garbage collection task over `dlm_locks`; the pairing needs
 `expirationd >= 1.7.0` installed. The task decides from
 `expires_at` through expirationd's built-in lifetime strategy and
-names `dlm.iterate_expired`, a cutter the DLM role installs in every
-instance of the group, which cuts each pass at the first lease that
-was still alive when the pass began: a pass costs the dead rows, not
-the whole space.
+names the two hooks the DLM role installs in every instance of the
+group: `dlm.iterate_expired`, a cutter that cuts each pass at the
+first lease that was still alive when the pass began, so a pass costs
+the dead rows and not the whole space, and `dlm.collect_expired`, a
+collector that deletes a row only if a fresh read inside the deleting
+transaction still finds it expired. A hand-over the collector cannot
+read — no lock name in the row it is given — is refused with
+`DLM_ILLEGAL_PARAMS`.
 
 ```yaml
 credentials:
@@ -498,7 +503,7 @@ roles_cfg:
           time_create_field: expires_at
           lifetime_in_seconds: 0
         iterate_with: dlm.iterate_expired
-        atomic_iteration: true
+        process_expired_tuple: dlm.collect_expired
         full_scan_delay: 1
 
 groups:
@@ -538,12 +543,20 @@ groups:
   lease verdict by its size, backward extending held leases and
   lengthening waits in flight, forward shortening them, and a step
   larger than a lease making a held lock expired and collectable.
-- A task naming any function hook, `is_expired` or
-  `iterate_with` among them, needs `atomic_iteration: true` and the
-  MVCC engine. Without them a hook that yields between reading a
-  row and deciding its fate can delete a lock its holder has just
-  refreshed; with them the conflicting batch aborts and the lease
-  survives.
+- A task whose hooks can yield between reading a row and deciding
+  its fate — a custom `is_expired` among them — names
+  `dlm.collect_expired` as its `process_expired_tuple` and leaves
+  `atomic_iteration` unset. A verdict carried over a yield is stale
+  by the time it runs: a holder may have refreshed the lease inside
+  the window. The collector takes that verdict again from a fresh
+  read inside the very transaction that deletes, so a concurrently
+  refreshed lease always survives the window, and the conflict a
+  racing write would raise is contained inside the collect rather
+  than reaching the task: expirationd's worker fiber survives every
+  pass, and a spared row is simply decided again by the next one.
+  (`atomic_iteration` also keeps the lease — MVCC aborts the
+  conflicting batch — but every aborted batch costs the worker fiber
+  and expirationd restarts the task; the collector pays nothing.)
 
 ## Development
 

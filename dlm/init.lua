@@ -15,4 +15,5 @@ return {
     acquire = core.acquire,
     release = core.release,
     iterate_expired = core.iterate_expired,
+    collect_expired = core.collect_expired,
 }
