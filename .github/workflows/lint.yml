@@ -1,0 +1,58 @@
+name: lint
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['**']
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    # A push to a same-repository branch and the pull request that branch
+    # carries are the same commit: only the push runs.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      # Keep this tag equal to the newest cell of the unit and
+      # integration matrices.
+      matrix:
+        tarantool: ['3.9']
+
+    container:
+      image: tarantool/tarantool:${{ matrix.tarantool }}
+
+    steps:
+      # The image carries neither git, make, unzip, a C toolchain nor
+      # Node 24: the Make gates and the pinned actions need them. Keep
+      # the Node tarball tag on the `using:` runtime the actions declare.
+      - name: Install the toolchain
+        run: |
+          apt-get update && apt-get install -y git make xz-utils unzip cmake gcc
+          curl -fsSL https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.xz \
+            | tar -xJ -C /usr/local --strip-components=1
+
+      - uses: actions/checkout@v7
+
+      - name: Install the rocks
+        run: make deps
+
+      - run: tt rocks lint dlm-scm-1.rockspec
+
+      # Under the TT_APP_NAME and TT_INSTANCE_NAME baked into the image
+      # tarantool boots its sys_env instance and the luacheck wrapper
+      # dies at startup.
+      - name: Luacheck
+        run: unset TT_APP_NAME TT_INSTANCE_NAME && make lint

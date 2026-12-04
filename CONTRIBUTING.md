@@ -39,8 +39,12 @@ installed for the GC suite, which boots the expirationd role beside
 `roles.dlm`. No metrics rock is installed: the binary carries the module and
 the suites adapt to an instance's own copy.
 
-Every PR must pass all four. While there is no CI these commands are the
-gate: the reviewer re-runs them on a real Tarantool 3.3.1 environment.
+Every PR must pass all four. The `lint`, `unit` and `integration` workflows on
+GitHub Actions run them for every push and pull request, in the official
+`tarantool/tarantool` images, over a Tarantool matrix of the rockspec floor
+(3.3.1) and the newest stable minor (3.9). `lint` runs on the newest cell
+only, `unit` and `integration` on both, and adds one check no Make target
+runs: `tt rocks lint dlm-scm-1.rockspec`.
 
 ## Writing tests
 
@@ -203,6 +207,7 @@ Each entry names a branch the suite cannot drive and the effect pin for it:
 ```text
 dlm-scm-1.rockspec    the dlm library and the roles.dlm role, one rock
 Makefile              the four test gates above
+.github/workflows/    one gate workflow per file, over the matrix above
 .luacheckrc           std=tarantool, 120 columns
 dlm/                  library (init, core, errors, metrics, version)
 roles/                application role (roles/dlm.lua)

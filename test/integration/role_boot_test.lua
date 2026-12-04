@@ -24,6 +24,20 @@ local TTL = 30
 local ADMIN = 'client'
 local ADMIN_PASSWORD = 'secret'
 
+-- boot_credentials is the users block both hand-written configs declare.
+-- The `replicator` entry pairs with the login cbuilder's default
+-- iproto.advertise.peer names: the applier patches that login into the
+-- replication peer URIs, and a login the config names must be a user the
+-- config defines, so replacing credentials must keep the pairing.
+local function boot_credentials()
+    return {
+        users = {
+            [ADMIN] = {password = ADMIN_PASSWORD, roles = {'super'}},
+            replicator = {password = 'secret', roles = {'replication'}},
+        },
+    }
+end
+
 -- This suite is not a documented example: it writes its own config and names
 -- its own listen ports, because ports are host-global and the example-booted
 -- suites already own the ranges their blocks declare. It gives the instance
@@ -55,8 +69,7 @@ local function single_boot(listen, entry)
             iproto = {listen = {{uri = listen}}},
         })
         :set_global_option('replication', {failover = 'election'})
-        :set_global_option('credentials',
-                           {users = {[ADMIN] = {password = ADMIN_PASSWORD, roles = {'super'}}}})
+        :set_global_option('credentials', boot_credentials())
         :config()
 end
 
@@ -230,8 +243,7 @@ end
 function gr.test_the_refused_boot_installed_nothing()
     gr.second = cluster:new(cbuilder:new()
         :add_instance('solo', {iproto = {listen = {{uri = REFUSED_LISTEN}}}})
-        :set_global_option('credentials',
-                           {users = {[ADMIN] = {password = ADMIN_PASSWORD, roles = {'super'}}}})
+        :set_global_option('credentials', boot_credentials())
         :config(), {setsearchroot = false}, {dir = gr.dir, auto_cleanup = false})
     gr.second:start()
     gr.second_cn = fixture.connect(gr.second.solo, ADMIN, ADMIN_PASSWORD)
