@@ -26,10 +26,18 @@ jobs:
 
     strategy:
       fail-fast: false
-      # Keep this tag equal to the newest cell of the unit and
-      # integration matrices.
       matrix:
+        # Keep this tag equal to the newest cell of the unit and
+        # integration matrices.
         tarantool: ['3.9']
+        # One cell per rockspec the repo ships, so a rockspec joins the
+        # gate when it is added and leaves when it is dropped. The scm
+        # entry is always there: it is the tree every branch carries.
+        # A release entry names the release rockspec the tree holds now,
+        # and the next bump adds its file as a new entry.
+        rockspec:
+          - dlm-scm-1.rockspec
+          - dlm-0.1.0-1.rockspec
 
     container:
       image: tarantool/tarantool:${{ matrix.tarantool }}
@@ -46,12 +54,13 @@ jobs:
 
       - uses: actions/checkout@v7
 
-      # The Make gates build the tree through the scm rockspec; this gate
-      # runs the lint and the install recipe the release rockspec ships,
-      # straight from the working tree: `rocks make` never fetches, so the
-      # gate holds before the release tag exists.
-      - name: Lint the release rockspec
-        run: tt rocks lint dlm-0.1.0-1.rockspec
+      # Both gates take the sources from the working tree: `tt rocks
+      # make` never fetches, so the release cell holds before its tag
+      # exists and the scm cell covers the tree the users install from a
+      # branch. Together they hold every rockspec's own build and
+      # install table.
+      - name: Lint the rockspec
+        run: tt rocks lint ${{ matrix.rockspec }}
 
-      - name: Build through the release rockspec
-        run: tt rocks make dlm-0.1.0-1.rockspec
+      - name: Build through the rockspec
+        run: tt rocks make ${{ matrix.rockspec }}
