@@ -539,7 +539,8 @@ cover latency.
 
 ## Development
 
-Build, test and contribution instructions live in CONTRIBUTING.md.
+Build, test and contribution instructions live in CONTRIBUTING.md, the
+release history in CHANGELOG.md.
 
 ## License
 

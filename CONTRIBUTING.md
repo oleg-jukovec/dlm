@@ -17,6 +17,7 @@ For the user-facing description and installation see README.md.
   - [Isolation](#isolation)
   - [The harness contract](#the-harness-contract)
   - [What no published driver reaches](#what-no-published-driver-reaches)
+- [Changelog](#changelog)
 - [Repository layout](#repository-layout)
 
 ## Toolchain
@@ -202,6 +203,28 @@ Each entry names a branch the suite cannot drive and the effect pin for it:
   machinery and documented in the `transact` comment of `dlm/core.lua`. Effect
   pins: MVCC is on in every example, a lock answer survives a failover.
 
+## Changelog
+
+CHANGELOG.md is the release history a user reads. It follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the rules below are
+what this repository adds to that format:
+
+- A user-facing change gets one bullet in `[Unreleased]`, written by the docs
+  PR that publishes it: one bullet per notable change, in the words a reader
+  of README.md needs, naming the public names it publishes so the two files
+  cannot drift apart. Internal refactors, CI and test churn get none.
+- A dated release section opens with a brief lead paragraph above its first
+  group, a couple of sentences on what the release gives a user: the bullets
+  carry the detail and the paragraph retells none of them. The open section
+  carries none, since it is the release step that writes it.
+- Nothing but a deliberate correction edits a released section.
+- A release renames `[Unreleased]` into the section named after the new
+  `dlm/version.lua` value, gives it the date its PR merged in ISO 8601
+  `YYYY-MM-DD`, opens a fresh empty `[Unreleased]` and adds the footnote
+  links. Tagging that commit stays a human action.
+- The changelog names no spec, ADR, issue, pull request or commit, and never
+  links the private tracker: it is a curated list, not a commit log.
+
 ## Repository layout
 
 ```text
@@ -215,7 +238,8 @@ test/unit/            pure-Lua luatest, no box
 test/integration/     luatest.cluster boot tests against the installed rock
 README.md             user-facing documentation
 CONTRIBUTING.md       this file, developer-facing documentation
+CHANGELOG.md          the release history a user reads
 ```
 
-Public documentation is these two files only: user-facing changes go to
-README.md, developer-facing ones here.
+Public documentation is these three files: user-facing changes go to
+README.md and to CHANGELOG.md, developer-facing ones here.
