@@ -455,7 +455,7 @@ function gr.test_readme_documents_the_catalog()
     for _, needle in ipairs({'### Metrics', 'DLM never installs the module and adds no dependency',
                             'per instance, never a cluster total',
                             'cannot declare labels publishes the other five metrics',
-                            'labeled counter is live by default from Tarantool 3.6',
+                            'labeled counter is live from 3.6.1',
                             '`' .. STORED .. '`', '`' .. GRANTED .. '`', '`' .. REFRESHED .. '`',
                             '`' .. RELEASED .. '`', '`' .. EXPIRED .. '`', '`' .. ERRORS .. '`'}) do
         if readme:find(needle, 1, true) == nil then

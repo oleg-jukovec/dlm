@@ -65,7 +65,7 @@ function role.validate(config)
     log.info('dlm role validated')
 end
 
--- `if_not_exists` makes creation idempotent: a second pass leaves an
+-- The `if_not_exists` flag makes creation idempotent: a second pass leaves an
 -- existing function row, and the execute grants it carries, untouched.
 -- setuid lets a CALLer without space rights change lock state through
 -- the function. The space and the function rows replicate.

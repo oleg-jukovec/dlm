@@ -161,7 +161,7 @@ function g.test_the_lua_module_section_shows_the_lifecycle_example()
         'dlm.acquire(\'report-builder\', 60, {token = taken.token})',
         'dlm.release(\'report-builder\', taken.token)',
     })
-    local comment = 'the manual case: free() drops the lock space'
+    local comment = 'The manual case: free() drops the lock space'
     local pair = 'dlm.free() dlm.init()'
     t.assert_equals(missing, {}, 'the Lua example demonstrates the lifecycle')
     t.assert_equals(occurs(readme, comment), 1,

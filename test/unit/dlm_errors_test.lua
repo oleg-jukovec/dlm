@@ -17,7 +17,7 @@ local g = t.group('dlm_errors')
 local KINDS = contract.KINDS
 
 local TYPE_PREFIX = 'DLM_'
--- dlm's half of the code space, so the decimals below read as the base
+-- The dlm half of the code space, so the decimals below read as the base
 -- plus a position.
 local CODE_BASE = 0x444C4D
 -- The positions dlm promises to stay inside: the code the wire carries

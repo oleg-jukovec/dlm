@@ -311,7 +311,7 @@ function gs.test_a_yielding_predicate_with_atomic_iteration_keeps_a_live_lease()
     gs.srv:eval([[
         local fiber = require('fiber')
         local expirationd = require('expirationd')
-        -- expirationd.task() raises for an unknown name.
+        -- The expirationd.task() call raises for an unknown name.
         if not pcall(expirationd.task, 'gc-scratch-task') then
             expirationd.start('gc-scratch-task', 'dlm_locks',
                               function()

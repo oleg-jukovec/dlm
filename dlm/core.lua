@@ -40,7 +40,7 @@ local TUPLE_FORMAT = {
 }
 
 local function is_integer(value)
-    -- type() already excludes cdata and everything non-numeric. `% 1
+    -- The type() call already excludes cdata and everything non-numeric. `% 1
     -- == 0` is exactly the whole numbers: 30.5 fails, NaN and Inf
     -- produce NaN and fail. This form survives the LuaJIT JIT (where
     -- ffi casts always report number for numbers) and needs no
@@ -167,7 +167,7 @@ local function space_or_raise()
 end
 
 local function assert_writable(what)
-    -- box.info.ro, not box.cfg.read_only: the former is true on a
+    -- Use box.info.ro, not box.cfg.read_only: the former is true on a
     -- follower while the latter is not.
     if box.info.ro then
         errors.new(errors.READ_ONLY,
@@ -176,7 +176,7 @@ local function assert_writable(what)
     end
 end
 
--- box.begin() takes the isolation level as the enum value; the
+-- The box.begin() call takes the isolation level as the enum value; the
 -- string name is not accepted. The enum table is missing from the
 -- luacheck tarantool std, hence the scoped ignore.
 -- luacheck: push ignore 143
@@ -226,7 +226,7 @@ local function transact(mutation)
         -- sync-queue failures) pass through untouched.
         error(result[2], 0)
     end
-    -- Box.commit() may itself raise: MVCC conflict, sync-queue error.
+    -- The box.commit() call may itself raise: MVCC conflict, sync-queue error.
     box.commit()
     return result[2]
 end

@@ -25,7 +25,7 @@ local metrics = require('dlm.metrics')
 
 local errors = {}
 
--- 'DLM' in ASCII, so a published code names its owner. The `code` the
+-- The base spells 'DLM' in ASCII, so a published code names its owner. The `code` the
 -- wire carries is a uint32 that wraps at 2^32, which is why the
 -- ordinals stay a small range above the base.
 local CODE_BASE = 0x444C4D
@@ -67,7 +67,7 @@ function errors.is(err, kind)
     if err == nil or type(kind) ~= 'table' then
         return false
     end
-    -- box.error objects are cdata carrying `type` and `code`; a Lua
+    -- The box.error objects are cdata carrying `type` and `code`; a Lua
     -- table error may carry the same fields. Strings, numbers and
     -- booleans are refused without being indexed.
     if type(err) ~= 'cdata' and type(err) ~= 'table' then
