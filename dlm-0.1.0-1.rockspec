@@ -17,7 +17,7 @@ dependencies = {
 }
 
 source = {
-    url = 'https://github.com/oleg-jukovec/dlm.git',
+    url = 'git+https://github.com/oleg-jukovec/dlm.git',
     tag = '0.1.0',
 }
 

@@ -64,3 +64,16 @@ jobs:
 
       - name: Build through the rockspec
         run: tt rocks make ${{ matrix.rockspec }}
+
+      # luarocks picks the fetch backend by the protocol of
+      # `source.url`, so `make` staying green says nothing about it: a
+      # bare `https://...git` URL is downloaded as a plain file and
+      # dies at unpacking with `unrecognized filename extension`, while
+      # only a `git+` protocol makes luarocks clone the tree. The scm
+      # rockspec names the default branch, which always exists, so this
+      # runs the real fetch on every branch: the release job runs the
+      # same fetch for a release rockspec, but only once its tag has
+      # already been pushed.
+      - name: Fetch through the scm rockspec
+        if: matrix.rockspec == 'dlm-scm-1.rockspec'
+        run: tt rocks install ./dlm-scm-1.rockspec
