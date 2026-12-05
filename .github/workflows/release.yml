@@ -80,8 +80,13 @@ jobs:
       # `dlm._VERSION` is `require('dlm.version')`, and a broken file
       # dies the require. The tag name and the module version must be
       # the same bare version string.
+      #
+      # Under the TT_APP_NAME and TT_INSTANCE_NAME baked into the image
+      # tarantool boots its sys_env instance, finds no cluster config and
+      # dies at startup before the expression runs.
       - name: Check the module version against the tag
         run: |
+          unset TT_APP_NAME TT_INSTANCE_NAME
           tag="${GITHUB_REF##*/}"
           version="$(tarantool -e "print(require('dlm.version'))")"
           echo "tag $tag, module version $version"
