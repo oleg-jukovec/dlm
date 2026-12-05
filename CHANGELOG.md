@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The `dlm` rock publishes on a static rocks server of its own, the
+  repository's GitHub Pages: `tt rocks install dlm 0.1.0
+  --server=https://oleg-jukovec.github.io/dlm/` installs a release
+  through the rockspec that release tag carries.
+
 ## [0.1.0] - 2026-12-04
 
 The first release: DLM gives a Tarantool 3 cluster a lock service that

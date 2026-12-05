@@ -68,8 +68,18 @@ Tarantool 3.3.1 or newer (CE or EE) and `tt` 2.10 or newer.
 ## Installation
 
 DLM ships as a single rock named `dlm`. It contains both the Lua
-library and the Tarantool 3 application role. The rock is not
-published to a rocks repository yet, so build it from a checkout:
+library and the Tarantool 3 application role. The rockspec of every
+release stands on the static rocks server the repository publishes
+through GitHub Pages; name the version you install, the server also
+carries an `scm` entry and `tt rocks` prefers it over any release:
+
+```sh
+tt rocks install dlm 0.1.0 --server=https://oleg-jukovec.github.io/dlm/
+```
+
+The `--server` option adds this server to the ones `tt rocks` already
+uses, it does not replace them. Building from a checkout stays the way
+to install an unrevised tree:
 
 ```sh
 tt rocks make

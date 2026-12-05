@@ -1,0 +1,75 @@
+name: rocks-server
+
+on:
+  push:
+    tags: ['**']
+  workflow_dispatch:
+
+# The GITHUB_TOKEN pushes the gh-pages branch GitHub Pages serves.
+# Once per repository, in Settings, Pages, Source: deploy from a
+# branch, gh-pages, / (root): a push to the branch before that makes
+# no page.
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      # Keep this tag equal to the newest cell of the rockspec gate:
+      # the luarocks that writes the manifest must be the one the
+      # client of the same image reads with.
+      matrix:
+        tarantool: ['3.9']
+
+    container:
+      image: tarantool/tarantool:${{ matrix.tarantool }}
+
+    steps:
+      # The image carries neither git, make, unzip, a C toolchain nor
+      # Node 24: the gates and the pinned actions need them. Keep the
+      # Node tarball tag on the `using:` runtime the actions declare.
+      - name: Install the toolchain
+        run: |
+          apt-get update && apt-get install -y git xz-utils unzip
+          curl -fsSL https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.xz \
+            | tar -xJ -C /usr/local --strip-components=1
+
+      # A tag push checks out the tag, so its own rockspec is in the
+      # tree beside the older release ones: the root accumulates them,
+      # never drops them. A dispatch runs on its chosen branch.
+      - uses: actions/checkout@v7
+
+      - name: Build the server directory
+        run: |
+          mkdir server && touch server/.nojekyll
+          cp ./*.rockspec server/
+          tt rocks admin make_manifest server
+          # The gate reads the directory the way the users do, with
+          # the same client: `tt rocks search --only-server` dies on
+          # an unreadable manifest and answers nothing about a rock
+          # the manifest lacks. A tag push holds its own version in
+          # there; a dispatch only holds that dlm is catalogued.
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tt rocks search dlm --only-server="$PWD/server" \
+              | grep -q "  ${GITHUB_REF_NAME}.*rockspec"
+          else
+            tt rocks search dlm --only-server="$PWD/server" | grep -q rockspec
+          fi
+
+      # force push: the branch is this job's output alone, and
+      # regenerating it over whatever it holds now is the whole point
+      # of a manual run.
+      - uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./server
+          publish_branch: gh-pages
+          force_push: true

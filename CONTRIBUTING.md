@@ -91,3 +91,11 @@ test/integration/     boots a real tt cluster over the installed rock
 
 A new file under `dlm/` or `roles/` needs a matching `build.install.lua`
 entry in the rockspec in the same commit, or it is not installed.
+
+A release adds its `dlm-<version>-1.rockspec` to the root and its
+release tag carries it; the release rockspecs of the older versions stay
+in the root forever — the rockspec matrix and the static rocks server
+enumerate the root, so a dropped file drops the version. The
+rocks-server workflow publishes every rockspec of the tagged commit to
+the `gh-pages` branch, and GitHub Pages serves that branch as the rocks
+server.
