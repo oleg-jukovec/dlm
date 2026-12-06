@@ -5,3 +5,5 @@ AGENTS.md
 tmp/
 luacov.stats.out
 luacov.report.out
+coverage-badge/
+.rocks_cov/

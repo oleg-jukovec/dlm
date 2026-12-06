@@ -1,5 +1,7 @@
 # DLM - Distributed Lock Manager for Tarantool 3
 
+![coverage](https://raw.githubusercontent.com/oleg-jukovec/dlm/badge/coverage.svg)
+
 DLM is a distributed lock manager for Tarantool 3: you run a Tarantool 3
 cluster with the dlm role, and your applications use that cluster to
 coordinate exclusive access to named resources. An application is any

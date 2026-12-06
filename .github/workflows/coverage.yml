@@ -1,0 +1,93 @@
+name: coverage
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['**']
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+# The badge step is the only writer: it force-pushes the badge branch that
+# README.md links its SVG from. A push made with this GITHUB_TOKEN starts no
+# workflow run, so the badge branch needs no branches-ignore in the gates.
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  coverage:
+    # A push to a same-repository branch and the pull request that branch
+    # carries are the same commit: only the push runs.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    container:
+      # The newest stable minor, the same reason as the lint gate: the
+      # number is one figure read off one run, not a matrix to compare.
+      image: tarantool/tarantool:3.9
+
+    env:
+      # The floor make coverage enforces; test/coverage/run.sh says how the
+      # number is measured.
+      MIN_COVERAGE: 90
+
+    steps:
+      # The image carries neither git, make, unzip, a C toolchain nor
+      # Node 24: the Make gates and the pinned actions need them. Keep
+      # the Node tarball tag on the `using:` runtime the actions declare.
+      - name: Install the toolchain
+        run: |
+          apt-get update && apt-get install -y git make xz-utils unzip cmake gcc
+          curl -fsSL https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.xz \
+            | tar -xJ -C /usr/local --strip-components=1
+
+      - uses: actions/checkout@v7
+
+      - name: Install the rocks
+        run: make deps
+
+      # Under the TT_APP_NAME and TT_INSTANCE_NAME baked into the image
+      # tarantool boots its sys_env instance and the suites die in their
+      # log init.
+      - name: Coverage gate
+        run: unset TT_APP_NAME TT_INSTANCE_NAME && make coverage
+
+      - name: Put the per-file table where a human reads it
+        run: |
+          {
+            echo '```'
+            sed -n '/^File[[:space:]]\+Hits/,$p' luacov.report.out
+            echo '```'
+            echo
+            echo 'The annotated source is the run artifact luacov.report.out.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the annotated report
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report
+          path: luacov.report.out
+          retention-days: 7
+
+      # Only a push to master draws and publishes the badge: a pull request
+      # measures but must not move the figure README.md shows, and a manual
+      # dispatch measures the checked-out commit, which is not necessarily
+      # master.
+      - name: Draw the badge
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: ./test/coverage/badge.sh
+
+      - name: Publish the badge branch
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: badge
+          publish_dir: ./coverage-badge
+          force_push: true

@@ -23,16 +23,21 @@ make deps             # Installs the rock and the pinned test rocks.
 make lint             # Runs luacheck over the whole tree.
 make test             # Runs luatest over test/unit.
 make test-integration # Runs luatest over test/integration.
+make coverage         # Both suites under luacov, gated at MIN_COVERAGE.
 ```
 
-`make deps` pins luatest 1.4.5, luacheck 0.26.0 and expirationd 1.7.0. DLM
-depends on neither expirationd nor the metrics module: expirationd is
-installed for the GC suite, which boots the expirationd role beside
-`roles.dlm`. No metrics rock is installed: the binary carries the module and
-the suites adapt to an instance's own copy.
+`make deps` pins luatest 1.4.5, luacheck 0.26.0, expirationd 1.7.0 and
+luacov 0.13.0. DLM depends on neither expirationd nor the metrics module:
+expirationd is installed for the GC suite, which boots the expirationd role
+beside `roles.dlm`. No metrics rock is installed: the binary carries the
+module and the suites adapt to an instance's own copy.
 
-Every PR must pass all four; the GitHub Actions workflows run them on every
+Every PR must pass all five; the GitHub Actions workflows run them on every
 push and pull request.
+
+`make coverage` needs tarantool on PATH and fails below the `MIN_COVERAGE`
+floor (90 by default); the annotated per-line report lands in
+`luacov.report.out`.
 
 ## Writing tests
 
@@ -87,6 +92,7 @@ dlm/                  library (init, core, errors, metrics, version)
 roles/                application role (roles/dlm.lua)
 test/unit/            pure-Lua luatest, no box
 test/integration/     boots a real tt cluster over the installed rock
+test/coverage/        the luacov gate behind make coverage
 ```
 
 A new file under `dlm/` or `roles/` needs a matching `build.install.lua`
